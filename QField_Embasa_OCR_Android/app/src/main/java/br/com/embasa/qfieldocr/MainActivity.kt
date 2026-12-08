@@ -6,9 +6,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -19,10 +23,13 @@ import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
@@ -31,6 +38,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var capture: Button
     private lateinit var focusMarker: View
+    private lateinit var guideBox: View
+    private lateinit var torchBtn: ToggleButton
+    private lateinit var candidatesBox: LinearLayout
+
+    private val bg = Executors.newSingleThreadExecutor()
+    private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private var lastLumaCheck = 0L
+    private var manualTorch = false
 
     private var imageCapture: ImageCapture? = null
     private var provider: ProcessCameraProvider? = null
@@ -90,6 +105,7 @@ class MainActivity : AppCompatActivity() {
         group.addView(general)
         group.setOnCheckedChangeListener { _, checked ->
             mode = if (checked == meter.id) METER else GENERAL
+            guideBox.visibility = if (mode == METER) View.VISIBLE else View.GONE
             status.text = if (mode == METER) {
                 "Modo Hidrômetro: toque sobre o código para ajustar o foco."
             } else {
@@ -121,6 +137,18 @@ class MainActivity : AppCompatActivity() {
             isClickable = false
         }
         cameraFrame.addView(focusMarker, FrameLayout.LayoutParams(dp(58), dp(58)))
+
+        // Moldura que mostra exatamente a região que será analisada (modo Hidrômetro).
+        guideBox = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), Color.WHITE)
+            }
+            isClickable = false
+        }
+        cameraFrame.addView(guideBox, FrameLayout.LayoutParams(dp(100), dp(100)))
+        preview.post { placeGuide(0.5f, 0.5f) }
         preview.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_UP) {
                 focusAt(event.x, event.y)
@@ -131,8 +159,40 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(cameraFrame)
 
+        // Lanterna + zoom
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        torchBtn = ToggleButton(this).apply {
+            textOn = "LANTERNA ON"
+            textOff = "LANTERNA OFF"
+            isChecked = false
+            setOnClickListener {
+                manualTorch = true
+                setTorch(isChecked)
+            }
+        }
+        controls.addView(torchBtn, LinearLayout.LayoutParams(0, dp(48), 1.2f))
+        controls.addView(TextView(this).apply {
+            text = "Zoom"
+            setTextColor(Color.DKGRAY)
+            setPadding(dp(10), 0, dp(4), 0)
+        })
+        controls.addView(SeekBar(this).apply {
+            max = 100
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) camera?.cameraControl?.setLinearZoom(p / 100f)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }, LinearLayout.LayoutParams(0, -2, 1.5f))
+        root.addView(controls)
+
         root.addView(TextView(this).apply {
-            text = "Toque sobre o código do hidrômetro para focar e depois fotografe."
+            text = "Toque sobre a plaqueta para focar (a moldura branca segue o toque). Evite reflexo: incline o celular ~20°."
             textSize = 12f
             setTextColor(Color.DKGRAY)
             gravity = Gravity.CENTER
@@ -154,13 +214,21 @@ class MainActivity : AppCompatActivity() {
         root.addView(status)
 
         root.addView(TextView(this).apply {
+            text = "Candidatos (toque para usar):"
+            textSize = 13f
+            setTextColor(Color.rgb(34, 34, 34))
+        })
+        candidatesBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        root.addView(HorizontalScrollView(this).apply { addView(candidatesBox) })
+
+        root.addView(TextView(this).apply {
             text = "Resultado (texto preto, editável e selecionável):"
             textSize = 14f
             setTextColor(Color.rgb(34, 34, 34))
         })
         result = EditText(this).apply {
-            minLines = 3
-            maxLines = 7
+            minLines = 2
+            maxLines = 6
             gravity = Gravity.TOP or Gravity.START
             textSize = 17f
             setTextColor(Color.BLACK)
@@ -171,7 +239,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(8), dp(8), dp(8))
             setTextIsSelectable(true)
         }
-        root.addView(result, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(result, LinearLayout.LayoutParams(-1, -2))
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row.addView(Button(this).apply {
@@ -193,7 +261,10 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(102, 102, 102))
         })
-        setContentView(root)
+        setContentView(ScrollView(this).apply {
+            isFillViewport = true
+            addView(root)
+        })
     }
 
     private fun startCamera() {
@@ -201,29 +272,101 @@ class MainActivity : AppCompatActivity() {
         future.addListener({
             try {
                 provider = future.get()
-                val cameraPreview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(preview.surfaceProvider)
+                try {
+                    bindUseCases(withAnalysis = true)
+                } catch (_: Exception) {
+                    // Alguns aparelhos não suportam 3 casos de uso ao mesmo tempo.
+                    bindUseCases(withAnalysis = false)
                 }
-                imageCapture = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                    .build()
-                provider?.unbindAll()
-                camera = provider?.bindToLifecycle(
-                    this,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    cameraPreview,
-                    imageCapture
-                )
-                status.text = "Câmera pronta. Toque sobre o código para ajustar o foco."
+                if (torchBtn.isChecked) setTorch(true)
+                status.text = "Câmera pronta. Toque sobre a plaqueta para focar."
             } catch (e: Exception) {
                 status.text = "Erro ao iniciar câmera: ${e.localizedMessage}"
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun bindUseCases(withAnalysis: Boolean) {
+        val p = provider ?: return
+        val cameraPreview = Preview.Builder().build().also {
+            it.setSurfaceProvider(preview.surfaceProvider)
+        }
+        imageCapture = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setFlashMode(ImageCapture.FLASH_MODE_OFF) // a lanterna contínua é melhor que o flash (menos reflexo)
+            .build()
+        p.unbindAll()
+        camera = if (withAnalysis) {
+            // Mede o brilho da prévia para sugerir/ligar a lanterna em locais escuros.
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+            analysis.setAnalyzer(analysisExecutor) { proxy ->
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastLumaCheck > 800) {
+                    lastLumaCheck = now
+                    val buf = proxy.planes[0].buffer
+                    val n = buf.remaining()
+                    var sum = 0L
+                    var cnt = 0
+                    var i = 0
+                    while (i < n) {
+                        sum += buf.get(i).toInt() and 0xFF
+                        cnt++
+                        i += 37
+                    }
+                    val luma = if (cnt > 0) (sum / cnt).toInt() else 128
+                    runOnUiThread { onLuma(luma) }
+                }
+                proxy.close()
+            }
+            p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, cameraPreview, imageCapture, analysis)
+        } else {
+            p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, cameraPreview, imageCapture)
+        }
+    }
+
+    private fun setTorch(on: Boolean) {
+        val cam = camera ?: return
+        if (!cam.cameraInfo.hasFlashUnit()) {
+            torchBtn.isChecked = false
+            status.text = "Este aparelho não tem lanterna."
+            return
+        }
+        cam.cameraControl.enableTorch(on)
+    }
+
+    private fun onLuma(luma: Int) {
+        if (luma >= DARK_LUMA || torchBtn.isChecked) return
+        if (camera?.cameraInfo?.hasFlashUnit() != true) return
+        if (!manualTorch) {
+            // Só liga automaticamente; nunca desliga sozinho. Se o usuário mexeu no botão, só avisa.
+            torchBtn.isChecked = true
+            setTorch(true)
+            status.text = "Pouca luz: lanterna ligada automaticamente."
+        } else {
+            status.text = "Ambiente escuro: ligue a lanterna para melhorar a leitura."
+        }
+    }
+
+    /** Posiciona a moldura de análise em torno do ponto (normalizado 0..1) da prévia. */
+    private fun placeGuide(cxN: Float, cyN: Float) {
+        val pw = preview.width
+        val ph = preview.height
+        if (pw <= 0 || ph <= 0) return
+        val gw = (pw * GUIDE_W).toInt()
+        val gh = (ph * GUIDE_H).toInt()
+        val lp = guideBox.layoutParams as FrameLayout.LayoutParams
+        lp.width = gw
+        lp.height = gh
+        guideBox.layoutParams = lp
+        guideBox.x = (cxN * pw - gw / 2f).coerceIn(0f, (pw - gw).toFloat())
+        guideBox.y = (cyN * ph - gh / 2f).coerceIn(0f, (ph - gh).toFloat())
+    }
+
     /**
      * Ajusta foco automático (AF) e exposição automática (AE) no ponto tocado.
-     * O marcador amarelo mostra visualmente a região escolhida.
+     * O marcador amarelo mostra o foco e a moldura branca mostra a área que será lida.
      */
     private fun focusAt(x: Float, y: Float) {
         val activeCamera = camera ?: run {
@@ -233,6 +376,7 @@ class MainActivity : AppCompatActivity() {
 
         focusXNorm = (x / preview.width.coerceAtLeast(1)).coerceIn(0f, 1f)
         focusYNorm = (y / preview.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+        placeGuide(focusXNorm!!, focusYNorm!!)
 
         val markerSize = dp(58)
         focusMarker.x = (x - markerSize / 2f).coerceIn(0f, (preview.width - markerSize).toFloat())
@@ -254,7 +398,7 @@ class MainActivity : AppCompatActivity() {
                 status.text = if (focusResult.isFocusSuccessful) {
                     "Foco ajustado. Confira os números e fotografe."
                 } else {
-                    "Foco solicitado. Se a imagem estiver nítida, fotografe; se não, aproxime ou afaste um pouco."
+                    "Foco solicitado. Se a imagem estiver nítida, fotografe; se não, afaste um pouco o celular e use o zoom."
                 }
             } catch (_: Exception) {
                 status.text = "Não foi possível confirmar o foco. Tente tocar novamente sobre os números."
@@ -268,6 +412,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         capture.isEnabled = false
+        candidatesBox.removeAllViews()
         status.text = "Fotografando..."
         val file = File(cacheDir, "ocr_${System.currentTimeMillis()}.jpg")
         val options = ImageCapture.OutputFileOptions.Builder(file).build()
@@ -282,101 +427,293 @@ class MainActivity : AppCompatActivity() {
             })
     }
 
+    // ------------------------------------------------------------------
+    // Pipeline de OCR: foto -> recorte -> várias versões -> ML Kit -> candidatos
+    // ------------------------------------------------------------------
+
     private fun recognize(file: File) {
-        status.text = "Reconhecendo no próprio celular..."
+        status.text = "Preparando imagem..."
+        val meterMode = mode == METER
+        val nx = focusXNorm
+        val ny = focusYNorm
+        val pw = preview.width
+        val ph = preview.height
+        bg.execute {
+            try {
+                val full = loadBitmap(file)
+                val crop = if (meterMode) cropForMeter(full, nx, ny, pw, ph) else full
+                val variants = if (meterMode) makeVariants(crop) else listOf(crop)
+                file.delete()
+                runOnUiThread { runOcr(variants, meterMode) }
+            } catch (t: Throwable) {
+                file.delete()
+                runOnUiThread {
+                    capture.isEnabled = true
+                    status.text = "Não foi possível processar a imagem: ${t.localizedMessage}"
+                }
+            }
+        }
+    }
+
+    private fun runOcr(variants: List<Bitmap>, meterMode: Boolean) {
+        status.text = "Reconhecendo no próprio celular (${variants.size} versões da imagem)..."
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-        try {
-            val image = InputImage.fromFilePath(this, android.net.Uri.fromFile(file))
-            recognizer.process(image)
-                .addOnSuccessListener { text ->
-                    // Primeiro tenta usar somente as linhas próximas ao ponto tocado.
-                    // Se nada for encontrado nessa região, mantém a leitura da imagem inteira.
-                    val nearbyLines = linesNearFocus(text, image)
-                    val usedFocusRegion = nearbyLines.isNotEmpty()
-                    val raw = (if (usedFocusRegion) nearbyLines else text.text.lines())
-                        .joinToString("\n").trim()
-                    if (raw.isBlank()) {
-                        status.text = "Nenhum texto encontrado. Toque sobre o código do hidrômetro para priorizar essa região e tente novamente."
-                    } else {
-                        val recognized = if (mode == METER) meterText(raw) else raw
-                        result.setText(recognized)
-                        result.setSelection(result.text.length)
-                        status.text = if (usedFocusRegion) {
-                            "Leitura priorizada na região do círculo amarelo. Confira e corrija antes de copiar."
-                        } else {
-                            "Texto não identificado perto do foco; foi usada a imagem inteira. Confira o resultado."
-                        }
+        val results = arrayOfNulls<Text>(variants.size)
+        var pending = variants.size
+        variants.forEachIndexed { i, bmp ->
+            recognizer.process(InputImage.fromBitmap(bmp, 0))
+                .addOnSuccessListener { results[i] = it }
+                .addOnCompleteListener {
+                    pending--
+                    if (pending == 0) {
+                        recognizer.close()
+                        capture.isEnabled = true
+                        showResults(results.filterNotNull(), meterMode)
                     }
                 }
-                .addOnFailureListener {
-                    status.text = "Erro no OCR: ${it.localizedMessage}"
-                }
-                .addOnCompleteListener {
-                    file.delete()
-                    recognizer.close()
-                    capture.isEnabled = true
-                }
-        } catch (e: Exception) {
-            file.delete()
-            recognizer.close()
-            capture.isEnabled = true
-            status.text = "Não foi possível ler a imagem: ${e.localizedMessage}"
         }
+    }
+
+    private fun showResults(texts: List<Text>, meterMode: Boolean) {
+        if (texts.isEmpty() || texts.all { it.text.isBlank() }) {
+            status.text = "Nenhum texto encontrado. Acenda a lanterna, aproxime e toque sobre os números."
+            return
+        }
+        if (!meterMode) {
+            result.setText(texts.first().text.trim())
+            result.setSelection(result.text.length)
+            status.text = "Confira e corrija antes de copiar."
+            return
+        }
+        val ranked = rankCandidates(texts)
+        if (ranked.isEmpty()) {
+            // Sem candidato no padrão: mostra as linhas com dígitos da leitura original.
+            result.setText(meterText(texts.first().text))
+            status.text = "Nenhum código no padrão esperado. Confira o texto lido e corrija."
+            return
+        }
+        result.setText(ranked.first())
+        result.setSelection(result.text.length)
+        candidatesBox.removeAllViews()
+        ranked.forEach { cand ->
+            candidatesBox.addView(Button(this).apply {
+                text = cand
+                isAllCaps = false
+                textSize = 15f
+                setOnClickListener {
+                    result.setText(cand)
+                    result.setSelection(result.text.length)
+                }
+            }, LinearLayout.LayoutParams(-2, dp(48)))
+        }
+        status.text = "Melhor candidato já está no resultado; toque em outro se estiver errado. Confira com a plaqueta."
+    }
+
+    /** Decodifica a foto, aplica a rotação EXIF e limita o tamanho para não estourar memória. */
+    private fun loadBitmap(file: File): Bitmap {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 4000) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+            ?: throw IllegalStateException("imagem inválida")
+        val degrees = when (ExifInterface(file.absolutePath)
+            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (degrees == 0f) return bmp
+        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(degrees) }, true)
     }
 
     /**
-     * Retorna as linhas cujo centro está próximo do ponto tocado na prévia.
-     * A prévia usa FILL_CENTER; por isso é necessário compensar o recorte central
-     * antes de comparar as coordenadas com as caixas retornadas pelo ML Kit.
+     * Recorta a mesma região mostrada na moldura branca. A prévia usa FILL_CENTER, então
+     * é preciso compensar o corte central para converter coordenadas da tela em da foto.
+     * Depois ajusta a escala (letras pequenas demais ou imagem enorme pioram o OCR).
      */
-    private fun linesNearFocus(
-        recognizedText: com.google.mlkit.vision.text.Text,
-        image: InputImage
-    ): List<String> {
-        val nx = focusXNorm ?: return emptyList()
-        val ny = focusYNorm ?: return emptyList()
-
-        val rotated = image.rotationDegrees == 90 || image.rotationDegrees == 270
-        val imageWidth = (if (rotated) image.height else image.width).toFloat()
-        val imageHeight = (if (rotated) image.width else image.height).toFloat()
-        if (imageWidth <= 0f || imageHeight <= 0f || preview.height <= 0) return emptyList()
-
-        val imageAspect = imageWidth / imageHeight
-        val previewAspect = preview.width.toFloat() / preview.height.toFloat()
-        var imageX = nx
-        var imageY = ny
-        if (imageAspect > previewAspect) {
-            val visibleFraction = previewAspect / imageAspect
-            imageX = (1f - visibleFraction) / 2f + nx * visibleFraction
-        } else if (imageAspect < previewAspect) {
-            val visibleFraction = imageAspect / previewAspect
-            imageY = (1f - visibleFraction) / 2f + ny * visibleFraction
-        }
-
-        val centerX = imageX * imageWidth
-        val centerY = imageY * imageHeight
-        val halfWidth = imageWidth * 0.18f
-        val halfHeight = imageHeight * 0.16f
-
-        return recognizedText.textBlocks
-            .flatMap { it.lines }
-            .filter { line ->
-                val bounds = line.boundingBox ?: return@filter false
-                val lineX = (bounds.left + bounds.right) / 2f
-                val lineY = (bounds.top + bounds.bottom) / 2f
-                kotlin.math.abs(lineX - centerX) <= halfWidth &&
-                    kotlin.math.abs(lineY - centerY) <= halfHeight
-            }
-            .map { it.text.trim() }
-            .filter { it.isNotEmpty() }
+    private fun cropForMeter(src: Bitmap, nx: Float?, ny: Float?, pw: Int, ph: Int): Bitmap {
+        if (pw <= 0 || ph <= 0) return scaleForOcr(src)
+        val cx = nx ?: 0.5f
+        val cy = ny ?: 0.5f
+        val l = (cx - GUIDE_W / 2f).coerceIn(0f, 1f - GUIDE_W)
+        val t = (cy - GUIDE_H / 2f).coerceIn(0f, 1f - GUIDE_H)
+        val iw = src.width.toFloat()
+        val ih = src.height.toFloat()
+        val imageAspect = iw / ih
+        val previewAspect = pw.toFloat() / ph
+        fun mx(v: Float) = if (imageAspect > previewAspect) {
+            val f = previewAspect / imageAspect
+            (1f - f) / 2f + v * f
+        } else v
+        fun my(v: Float) = if (imageAspect < previewAspect) {
+            val f = imageAspect / previewAspect
+            (1f - f) / 2f + v * f
+        } else v
+        val x0 = (mx(l) * iw).toInt().coerceIn(0, src.width - 2)
+        val y0 = (my(t) * ih).toInt().coerceIn(0, src.height - 2)
+        val x1 = (mx(l + GUIDE_W) * iw).toInt().coerceIn(x0 + 1, src.width)
+        val y1 = (my(t + GUIDE_H) * ih).toInt().coerceIn(y0 + 1, src.height)
+        return scaleForOcr(Bitmap.createBitmap(src, x0, y0, x1 - x0, y1 - y0))
     }
 
-    /** No modo hidrômetro, preserva códigos mistos, como Y17K000567. */
+    private fun scaleForOcr(b: Bitmap): Bitmap {
+        val w = b.width
+        val factor = when {
+            w < 1400 -> minOf(3f, 1400f / w)
+            w > 2000 -> 2000f / w
+            else -> 1f
+        }
+        if (factor == 1f) return b
+        return Bitmap.createScaledBitmap(b, (b.width * factor).toInt(), (b.height * factor).toInt(), true)
+    }
+
+    /**
+     * Gera versões da imagem que realçam números em relevo/pintura:
+     *  0) original;
+     *  1) cinza com contraste esticado;
+     *  2) canal vermelho invertido: letras douradas (R alto) sobre tinta azul (R baixo) viram
+     *     texto escuro em fundo claro;
+     *  3) vermelho menos azul, invertido: mesma ideia, mais forte contra o azul.
+     * O ML Kit lê todas e os candidatos que aparecem em várias versões ganham mais pontos.
+     */
+    private fun makeVariants(src: Bitmap): List<Bitmap> {
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val gray = IntArray(px.size)
+        val red = IntArray(px.size)
+        val rb = IntArray(px.size)
+        for (i in px.indices) {
+            val c = px[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            gray[i] = (299 * r + 587 * g + 114 * b) / 1000
+            red[i] = r
+            rb[i] = (r - b + 255) / 2
+        }
+        return listOf(
+            src,
+            toBitmap(stretch(gray), w, h, invert = false),
+            toBitmap(stretch(red), w, h, invert = true),
+            toBitmap(stretch(rb), w, h, invert = true)
+        )
+    }
+
+    /** Estica o histograma entre os percentis 1% e 99%. */
+    private fun stretch(ch: IntArray): IntArray {
+        val hist = IntArray(256)
+        ch.forEach { hist[it.coerceIn(0, 255)]++ }
+        val total = ch.size
+        var acc = 0
+        var lo = 0
+        var hi = 255
+        for (v in 0..255) { acc += hist[v]; if (acc >= total * 0.01) { lo = v; break } }
+        acc = 0
+        for (v in 255 downTo 0) { acc += hist[v]; if (acc >= total * 0.01) { hi = v; break } }
+        if (hi - lo < 10) return ch
+        return IntArray(ch.size) { ((ch[it] - lo) * 255 / (hi - lo)).coerceIn(0, 255) }
+    }
+
+    private fun toBitmap(ch: IntArray, w: Int, h: Int, invert: Boolean): Bitmap {
+        val out = IntArray(ch.size) {
+            val v = if (invert) 255 - ch[it] else ch[it]
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    // ------------------------------------------------------------------
+    // Candidatos
+    // ------------------------------------------------------------------
+
+    /** Em tokens majoritariamente numéricos, troca letras parecidas (O->0, I->1...). */
+    private fun fixDigits(s: String): String {
+        if (s.isEmpty() || s.count(Char::isDigit) < s.length * 0.6) return s
+        return s.map {
+            when (it) {
+                'O', 'Q', 'D' -> '0'
+                'I', 'L' -> '1'
+                'S' -> '5'
+                'B' -> '8'
+                'Z' -> '2'
+                else -> it
+            }
+        }.joinToString("")
+    }
+
+    /** Prefixos como A13N / A22HW / Y17K: letra + 2 dígitos. Corrige "AI3N" -> "A13N". */
+    private fun fixPrefix(s: String): String {
+        if (s.length !in 4..7 || !s[0].isLetter() || s.none(Char::isDigit)) return s
+        val c = s.toCharArray()
+        for (i in 1..2) {
+            c[i] = when (c[i]) {
+                'O', 'Q', 'D' -> '0'
+                'I', 'L' -> '1'
+                'S' -> '5'
+                'B' -> '8'
+                'Z' -> '2'
+                else -> c[i]
+            }
+        }
+        return String(c)
+    }
+
+    private fun isPrefix(a: String) =
+        a.length in 3..7 && a.any(Char::isLetter) && a.any(Char::isDigit)
+
+    private fun isSerial(b: String) = b.length in 5..9 && b.all(Char::isDigit)
+
+    /**
+     * Junta o que cada versão da imagem leu. Gera candidatos:
+     *  - números soltos (ex.: 304882);
+     *  - prefixo + número em linhas consecutivas (ex.: A13N + 304882 -> A13N304882).
+     * Pontuação: votos (em quantas versões apareceu) + bônus pelo formato esperado.
+     */
+    private fun rankCandidates(texts: List<Text>): List<String> {
+        val votes = HashMap<String, MutableSet<Int>>()
+        texts.forEachIndexed { vi, t ->
+            val tokens = ArrayList<String>()
+            t.textBlocks.flatMap { it.lines }
+                .sortedBy { it.boundingBox?.top ?: 0 }
+                .forEach { line ->
+                    line.text.uppercase().split(Regex("\\s+")).forEach { raw ->
+                        val clean = raw.filter(Char::isLetterOrDigit)
+                        if (clean.length >= 3) tokens.add(fixPrefix(fixDigits(clean)))
+                    }
+                }
+            val found = HashSet<String>()
+            for (i in tokens.indices) {
+                val a = tokens[i]
+                if (a != "EMBASA" && a.length >= 4 && a.any(Char::isDigit)) found.add(a)
+                if (i + 1 < tokens.size && isPrefix(a) && isSerial(tokens[i + 1])) {
+                    found.add(a + tokens[i + 1])
+                }
+            }
+            found.forEach { votes.getOrPut(it) { mutableSetOf() }.add(vi) }
+        }
+        return votes.entries
+            .map { (cand, v) ->
+                var score = v.size * 10
+                if (COMBO.matches(cand)) score += 8
+                else if (cand.length in 5..9 && cand.all(Char::isDigit)) score += 4
+                if (cand.length < 5) score -= 3
+                cand to score
+            }
+            .sortedByDescending { it.second }
+            .take(6)
+            .map { it.first }
+    }
+
+    /** Plano B: linhas com dígitos do texto lido (comportamento antigo). */
     private fun meterText(raw: String): String {
         val lines = raw.lines()
             .map { line -> line.trim().filter { it.isLetterOrDigit() || it.isWhitespace() } }
             .filter { line -> line.any(Char::isDigit) && line.count(Char::isLetterOrDigit) >= 4 }
-
         val alphanumeric = lines.filter { line ->
             line.any(Char::isLetter) && line.any(Char::isDigit)
         }
@@ -405,11 +742,20 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         provider?.unbindAll()
+        bg.shutdown()
+        analysisExecutor.shutdown()
         super.onDestroy()
     }
 
     companion object {
         private const val METER = 0
         private const val GENERAL = 1
+        // Área analisada, em fração da prévia (a moldura branca usa os mesmos valores).
+        private const val GUIDE_W = 0.92f
+        private const val GUIDE_H = 0.55f
+        // Brilho médio (0-255) abaixo do qual a lanterna é sugerida/ligada.
+        private const val DARK_LUMA = 45
+        // Ex.: A13N304882, A22HW0041164, Y17K000567
+        private val COMBO = Regex("^[A-Z]{1,2}\\d{2}[A-Z]{0,2}\\d{5,9}$")
     }
 }
