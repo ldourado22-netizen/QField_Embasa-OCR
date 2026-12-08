@@ -16,6 +16,7 @@ import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var guideBox: View
     private lateinit var torchBtn: ToggleButton
     private lateinit var candidatesBox: LinearLayout
+    private lateinit var formScroll: ScrollView
 
     private val bg = Executors.newSingleThreadExecutor()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
@@ -62,6 +64,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         buildUi()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED) startCamera()
@@ -240,6 +243,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(8), dp(8), dp(8))
             // EditText já permite edição e seleção por toque longo; não habilitar
             // seleção permanente para manter o teclado e o cursor funcionando.
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) formScroll.postDelayed({ ensureResultVisible() }, 350)
+            }
         }
         root.addView(result, LinearLayout.LayoutParams(-1, -2))
 
@@ -264,10 +270,11 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(102, 102, 102))
         })
-        setContentView(ScrollView(this).apply {
+        formScroll = ScrollView(this).apply {
             isFillViewport = true
             addView(root)
-        })
+        }
+        setContentView(formScroll)
     }
 
     private fun startCamera() {
@@ -446,7 +453,16 @@ class MainActivity : AppCompatActivity() {
             try {
                 val full = loadBitmap(file)
                 val crop = if (meterMode) cropForMeter(full, nx, ny, pw, ph) else full
-                val variants = if (meterMode) makeVariants(crop) else listOf(crop)
+                val variants = if (meterMode) {
+                    // O recorte amplo tolera toque impreciso; o estreito aumenta os caracteres
+                    // quando a plaqueta ocupa apenas parte da prévia.
+                    val tightCrop = cropForMeter(
+                        full, nx, ny, pw, ph,
+                        GUIDE_W * TIGHT_CROP_SCALE,
+                        GUIDE_H * TIGHT_CROP_SCALE
+                    )
+                    makeVariants(crop) + makeVariants(tightCrop)
+                } else listOf(crop)
                 file.delete()
                 runOnUiThread { runOcr(variants, meterMode) }
             } catch (t: Throwable) {
@@ -538,12 +554,20 @@ class MainActivity : AppCompatActivity() {
      * é preciso compensar o corte central para converter coordenadas da tela em da foto.
      * Depois ajusta a escala (letras pequenas demais ou imagem enorme pioram o OCR).
      */
-    private fun cropForMeter(src: Bitmap, nx: Float?, ny: Float?, pw: Int, ph: Int): Bitmap {
+    private fun cropForMeter(
+        src: Bitmap,
+        nx: Float?,
+        ny: Float?,
+        pw: Int,
+        ph: Int,
+        cropW: Float = GUIDE_W,
+        cropH: Float = GUIDE_H
+    ): Bitmap {
         if (pw <= 0 || ph <= 0) return scaleForOcr(src)
         val cx = nx ?: 0.5f
         val cy = ny ?: 0.5f
-        val l = (cx - GUIDE_W / 2f).coerceIn(0f, 1f - GUIDE_W)
-        val t = (cy - GUIDE_H / 2f).coerceIn(0f, 1f - GUIDE_H)
+        val l = (cx - cropW / 2f).coerceIn(0f, 1f - cropW)
+        val t = (cy - cropH / 2f).coerceIn(0f, 1f - cropH)
         val iw = src.width.toFloat()
         val ih = src.height.toFloat()
         val imageAspect = iw / ih
@@ -558,8 +582,8 @@ class MainActivity : AppCompatActivity() {
         } else v
         val x0 = (mx(l) * iw).toInt().coerceIn(0, src.width - 2)
         val y0 = (my(t) * ih).toInt().coerceIn(0, src.height - 2)
-        val x1 = (mx(l + GUIDE_W) * iw).toInt().coerceIn(x0 + 1, src.width)
-        val y1 = (my(t + GUIDE_H) * ih).toInt().coerceIn(y0 + 1, src.height)
+        val x1 = (mx(l + cropW) * iw).toInt().coerceIn(x0 + 1, src.width)
+        val y1 = (my(t + cropH) * ih).toInt().coerceIn(y0 + 1, src.height)
         return scaleForOcr(Bitmap.createBitmap(src, x0, y0, x1 - x0, y1 - y0))
     }
 
@@ -749,6 +773,19 @@ class MainActivity : AppCompatActivity() {
         window.decorView.postDelayed({ moveTaskToBack(true) }, 300)
     }
 
+    /** Mantém o campo de resultado visível quando o teclado virtual aparece. */
+    private fun ensureResultVisible() {
+        if (!::formScroll.isInitialized || !result.hasFocus()) return
+        val visibleFrame = android.graphics.Rect()
+        window.decorView.getWindowVisibleDisplayFrame(visibleFrame)
+        val location = IntArray(2)
+        result.getLocationOnScreen(location)
+        val resultBottom = location[1] + result.height
+        val safeBottom = visibleFrame.bottom - dp(20)
+        val overflow = resultBottom - safeBottom
+        if (overflow > 0) formScroll.smoothScrollBy(0, overflow + dp(20))
+    }
+
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
@@ -762,8 +799,9 @@ class MainActivity : AppCompatActivity() {
         private const val METER = 0
         private const val GENERAL = 1
         // Área analisada, em fração da prévia (a moldura branca usa os mesmos valores).
-        private const val GUIDE_W = 0.92f
-        private const val GUIDE_H = 0.55f
+        private const val GUIDE_W = 0.86f
+        private const val GUIDE_H = 0.44f
+        private const val TIGHT_CROP_SCALE = 0.72f
         // Brilho médio (0-255) abaixo do qual a lanterna é sugerida/ligada.
         private const val DARK_LUMA = 45
         // Ex.: A13N304882, A22HW0041164, Y17K000567
