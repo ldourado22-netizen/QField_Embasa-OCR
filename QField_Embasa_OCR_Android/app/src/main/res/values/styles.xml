@@ -1,0 +1,10 @@
+<resources>
+<style name="Theme.QFieldEmbasa" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+    <item name="colorPrimary">#0077A8</item>
+    <item name="colorPrimaryVariant">#005B82</item>
+    <item name="colorSecondary">#00A86B</item>
+    <item name="android:statusBarColor">#005B82</item>
+    <item name="android:navigationBarColor">#FFFFFF</item>
+    <item name="android:windowLightNavigationBar">true</item>
+</style>
+</resources>
