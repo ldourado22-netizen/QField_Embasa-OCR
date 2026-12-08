@@ -36,6 +36,9 @@ class MainActivity : AppCompatActivity() {
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var mode = METER
+    // Posição do toque, normalizada em relação à área visível da câmera.
+    private var focusXNorm: Float? = null
+    private var focusYNorm: Float? = null
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it) startCamera() else status.text = "Permissão da câmera é necessária."
@@ -88,7 +91,7 @@ class MainActivity : AppCompatActivity() {
         group.setOnCheckedChangeListener { _, checked ->
             mode = if (checked == meter.id) METER else GENERAL
             status.text = if (mode == METER) {
-                "Modo Hidrômetro: toque sobre os números para ajustar o foco."
+                "Modo Hidrômetro: toque sobre o código para ajustar o foco."
             } else {
                 "Modo Texto geral: toque no texto para ajustar o foco."
             }
@@ -129,7 +132,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(cameraFrame)
 
         root.addView(TextView(this).apply {
-            text = "Toque sobre o número do hidrômetro para focar e depois fotografe."
+            text = "Toque sobre o código do hidrômetro para focar e depois fotografe."
             textSize = 12f
             setTextColor(Color.DKGRAY)
             gravity = Gravity.CENTER
@@ -211,7 +214,7 @@ class MainActivity : AppCompatActivity() {
                     cameraPreview,
                     imageCapture
                 )
-                status.text = "Câmera pronta. Toque sobre os números para ajustar o foco."
+                status.text = "Câmera pronta. Toque sobre o código para ajustar o foco."
             } catch (e: Exception) {
                 status.text = "Erro ao iniciar câmera: ${e.localizedMessage}"
             }
@@ -227,6 +230,9 @@ class MainActivity : AppCompatActivity() {
             status.text = "A câmera ainda não está pronta."
             return
         }
+
+        focusXNorm = (x / preview.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+        focusYNorm = (y / preview.height.coerceAtLeast(1)).coerceIn(0f, 1f)
 
         val markerSize = dp(58)
         focusMarker.x = (x - markerSize / 2f).coerceIn(0f, (preview.width - markerSize).toFloat())
@@ -283,13 +289,23 @@ class MainActivity : AppCompatActivity() {
             val image = InputImage.fromFilePath(this, android.net.Uri.fromFile(file))
             recognizer.process(image)
                 .addOnSuccessListener { text ->
-                    val raw = text.text.trim()
+                    // Primeiro tenta usar somente as linhas próximas ao ponto tocado.
+                    // Se nada for encontrado nessa região, mantém a leitura da imagem inteira.
+                    val nearbyLines = linesNearFocus(text, image)
+                    val usedFocusRegion = nearbyLines.isNotEmpty()
+                    val raw = (if (usedFocusRegion) nearbyLines else text.text.lines())
+                        .joinToString("\n").trim()
                     if (raw.isBlank()) {
-                        status.text = "Nenhum texto encontrado. Toque sobre os números para focar, aproxime a câmera e tente novamente."
+                        status.text = "Nenhum texto encontrado. Toque sobre o código do hidrômetro para priorizar essa região e tente novamente."
                     } else {
-                        result.setText(if (mode == METER) meterText(raw) else raw)
+                        val recognized = if (mode == METER) meterText(raw) else raw
+                        result.setText(recognized)
                         result.setSelection(result.text.length)
-                        status.text = "Leitura concluída. Confira e corrija antes de copiar."
+                        status.text = if (usedFocusRegion) {
+                            "Leitura priorizada na região do círculo amarelo. Confira e corrija antes de copiar."
+                        } else {
+                            "Texto não identificado perto do foco; foi usada a imagem inteira. Confira o resultado."
+                        }
                     }
                 }
                 .addOnFailureListener {
@@ -308,10 +324,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Retorna as linhas cujo centro está próximo do ponto tocado na prévia.
+     * A prévia usa FILL_CENTER; por isso é necessário compensar o recorte central
+     * antes de comparar as coordenadas com as caixas retornadas pelo ML Kit.
+     */
+    private fun linesNearFocus(
+        recognizedText: com.google.mlkit.vision.text.Text,
+        image: InputImage
+    ): List<String> {
+        val nx = focusXNorm ?: return emptyList()
+        val ny = focusYNorm ?: return emptyList()
+
+        val rotated = image.rotationDegrees == 90 || image.rotationDegrees == 270
+        val imageWidth = (if (rotated) image.height else image.width).toFloat()
+        val imageHeight = (if (rotated) image.width else image.height).toFloat()
+        if (imageWidth <= 0f || imageHeight <= 0f || preview.height <= 0) return emptyList()
+
+        val imageAspect = imageWidth / imageHeight
+        val previewAspect = preview.width.toFloat() / preview.height.toFloat()
+        var imageX = nx
+        var imageY = ny
+        if (imageAspect > previewAspect) {
+            val visibleFraction = previewAspect / imageAspect
+            imageX = (1f - visibleFraction) / 2f + nx * visibleFraction
+        } else if (imageAspect < previewAspect) {
+            val visibleFraction = imageAspect / previewAspect
+            imageY = (1f - visibleFraction) / 2f + ny * visibleFraction
+        }
+
+        val centerX = imageX * imageWidth
+        val centerY = imageY * imageHeight
+        val halfWidth = imageWidth * 0.18f
+        val halfHeight = imageHeight * 0.16f
+
+        return recognizedText.textBlocks
+            .flatMap { it.lines }
+            .filter { line ->
+                val bounds = line.boundingBox ?: return@filter false
+                val lineX = (bounds.left + bounds.right) / 2f
+                val lineY = (bounds.top + bounds.bottom) / 2f
+                kotlin.math.abs(lineX - centerX) <= halfWidth &&
+                    kotlin.math.abs(lineY - centerY) <= halfHeight
+            }
+            .map { it.text.trim() }
+            .filter { it.isNotEmpty() }
+    }
+
+    /** No modo hidrômetro, preserva códigos mistos, como Y17K000567. */
     private fun meterText(raw: String): String {
-        val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val lines = raw.lines()
+            .map { line -> line.trim().filter { it.isLetterOrDigit() || it.isWhitespace() } }
+            .filter { line -> line.any(Char::isDigit) && line.count(Char::isLetterOrDigit) >= 4 }
+
+        val alphanumeric = lines.filter { line ->
+            line.any(Char::isLetter) && line.any(Char::isDigit)
+        }
         val numeric = lines.filter { line -> line.any(Char::isDigit) }
-        return (numeric.ifEmpty { lines }).joinToString("\n").take(15)
+        return (alphanumeric.ifEmpty { numeric.ifEmpty { lines } })
+            .joinToString("\n")
+            .take(30)
     }
 
     private fun copyText() {
