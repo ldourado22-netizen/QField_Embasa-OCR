@@ -16,6 +16,7 @@ import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -222,7 +223,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(HorizontalScrollView(this).apply { addView(candidatesBox) })
 
         root.addView(TextView(this).apply {
-            text = "Resultado (texto preto, editável e selecionável):"
+            text = "Resultado (texto preto e editável):"
             textSize = 14f
             setTextColor(Color.rgb(34, 34, 34))
         })
@@ -237,7 +238,8 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.WHITE)
             backgroundTintList = ColorStateList.valueOf(Color.GRAY)
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            setTextIsSelectable(true)
+            // EditText já permite edição e seleção por toque longo; não habilitar
+            // seleção permanente para manter o teclado e o cursor funcionando.
         }
         root.addView(result, LinearLayout.LayoutParams(-1, -2))
 
@@ -250,6 +252,7 @@ class MainActivity : AppCompatActivity() {
             text = "LIMPAR"
             setOnClickListener {
                 result.text.clear()
+                candidatesBox.removeAllViews()
                 status.text = "Campo limpo."
             }
         }, LinearLayout.LayoutParams(0, dp(52), 1f))
@@ -413,6 +416,7 @@ class MainActivity : AppCompatActivity() {
         }
         capture.isEnabled = false
         candidatesBox.removeAllViews()
+        result.text.clear()
         status.text = "Fotografando..."
         val file = File(cacheDir, "ocr_${System.currentTimeMillis()}.jpg")
         val options = ImageCapture.OutputFileOptions.Builder(file).build()
@@ -735,7 +739,14 @@ class MainActivity : AppCompatActivity() {
         }
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Texto OCR", text.trim()))
-        Toast.makeText(this, "Copiado. Volte ao QField e cole no campo.", Toast.LENGTH_LONG).show()
+        val inputMethodManager = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        inputMethodManager.hideSoftInputFromWindow(result.windowToken, 0)
+        result.text.clear()
+        result.clearFocus()
+        candidatesBox.removeAllViews()
+        status.text = "Texto copiado. Retornando ao app anterior..."
+        Toast.makeText(this, "Texto copiado. Voltando ao QField.", Toast.LENGTH_SHORT).show()
+        window.decorView.postDelayed({ moveTaskToBack(true) }, 300)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
