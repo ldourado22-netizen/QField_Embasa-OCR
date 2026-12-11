@@ -25,6 +25,8 @@ import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -41,9 +43,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var capture: Button
     private lateinit var focusMarker: View
     private lateinit var guideBox: View
+    private lateinit var capturedPhotoView: ImageView
     private lateinit var torchBtn: ToggleButton
     private lateinit var candidatesBox: LinearLayout
     private lateinit var formScroll: ScrollView
+    private var capturedPhotoBitmap: Bitmap? = null
 
     private val bg = Executors.newSingleThreadExecutor()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
@@ -109,7 +113,7 @@ class MainActivity : AppCompatActivity() {
         group.addView(general)
         group.setOnCheckedChangeListener { _, checked ->
             mode = if (checked == meter.id) METER else GENERAL
-            guideBox.visibility = if (mode == METER) View.VISIBLE else View.GONE
+            guideBox.visibility = if (mode == METER && capturedPhotoBitmap == null) View.VISIBLE else View.GONE
             status.text = if (mode == METER) {
                 "Modo Hidrômetro: toque sobre o código para ajustar o foco."
             } else {
@@ -129,6 +133,16 @@ class MainActivity : AppCompatActivity() {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
         cameraFrame.addView(preview)
+
+        capturedPhotoView = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            contentDescription = "Foto capturada; toque para ampliar"
+            setOnClickListener { showCapturedPhotoDialog() }
+        }
+        cameraFrame.addView(capturedPhotoView)
 
         focusMarker = View(this).apply {
             val ring = GradientDrawable().apply {
@@ -244,7 +258,7 @@ class MainActivity : AppCompatActivity() {
             // EditText já permite edição e seleção por toque longo; não habilitar
             // seleção permanente para manter o teclado e o cursor funcionando.
             setOnFocusChangeListener { _, hasFocus ->
-                if (hasFocus) formScroll.postDelayed({ ensureResultVisible() }, 350)
+                if (hasFocus) formScroll.postDelayed({ scrollResultIntoView() }, 300)
             }
         }
         root.addView(result, LinearLayout.LayoutParams(-1, -2))
@@ -259,6 +273,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 result.text.clear()
                 candidatesBox.removeAllViews()
+                clearCapturedPhoto()
                 status.text = "Campo limpo."
             }
         }, LinearLayout.LayoutParams(0, dp(52), 1f))
@@ -275,6 +290,21 @@ class MainActivity : AppCompatActivity() {
             addView(root)
         }
         setContentView(formScroll)
+        ViewCompat.setOnApplyWindowInsetsListener(formScroll) { _, insets ->
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val extraBottom = if (imeBottom > 0) maxOf(imeBottom, dp(240)) else 0
+            if (formScroll.paddingBottom != extraBottom) {
+                formScroll.setPadding(
+                    formScroll.paddingLeft, formScroll.paddingTop,
+                    formScroll.paddingRight, extraBottom
+                )
+            }
+            if (imeBottom > 0 && result.hasFocus()) {
+                formScroll.post { scrollResultIntoView() }
+            }
+            insets
+        }
+        ViewCompat.requestApplyInsets(formScroll)
     }
 
     private fun startCamera() {
@@ -421,6 +451,8 @@ class MainActivity : AppCompatActivity() {
             status.text = "Câmera ainda não está pronta."
             return
         }
+        clearCapturedPhoto()
+        preview.visibility = View.VISIBLE
         capture.isEnabled = false
         candidatesBox.removeAllViews()
         result.text.clear()
@@ -452,6 +484,7 @@ class MainActivity : AppCompatActivity() {
         bg.execute {
             try {
                 val full = loadBitmap(file)
+                val reviewPhoto = scaleForReview(full)
                 val crop = if (meterMode) cropForMeter(full, nx, ny, pw, ph) else full
                 val variants = if (meterMode) {
                     // O recorte amplo tolera toque impreciso; o estreito aumenta os caracteres
@@ -464,7 +497,10 @@ class MainActivity : AppCompatActivity() {
                     makeVariants(crop) + makeVariants(tightCrop)
                 } else listOf(crop)
                 file.delete()
-                runOnUiThread { runOcr(variants, meterMode) }
+                runOnUiThread {
+                    showCapturedPhoto(reviewPhoto)
+                    runOcr(variants, meterMode)
+                }
             } catch (t: Throwable) {
                 file.delete()
                 runOnUiThread {
@@ -496,20 +532,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun showResults(texts: List<Text>, meterMode: Boolean) {
         if (texts.isEmpty() || texts.all { it.text.isBlank() }) {
-            status.text = "Nenhum texto encontrado. Acenda a lanterna, aproxime e toque sobre os números."
+            status.text = "Nenhum texto encontrado. Toque na foto para ampliar e confira o enquadramento."
             return
         }
         if (!meterMode) {
             result.setText(texts.first().text.trim())
             result.setSelection(result.text.length)
-            status.text = "Confira e corrija antes de copiar."
+            status.text = "Confira o texto na foto e corrija antes de copiar."
             return
         }
         val ranked = rankCandidates(texts)
         if (ranked.isEmpty()) {
             // Sem candidato no padrão: mostra as linhas com dígitos da leitura original.
             result.setText(meterText(texts.first().text))
-            status.text = "Nenhum código no padrão esperado. Confira o texto lido e corrija."
+            status.text = "Nenhum código no padrão esperado. Confira a foto e corrija o resultado."
             return
         }
         result.setText(ranked.first())
@@ -526,7 +562,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }, LinearLayout.LayoutParams(-2, dp(48)))
         }
-        status.text = "Melhor candidato já está no resultado; toque em outro se estiver errado. Confira com a plaqueta."
+        status.text = "Confira o resultado pela foto; toque na imagem para ampliar."
     }
 
     /** Decodifica a foto, aplica a rotação EXIF e limita o tamanho para não estourar memória. */
@@ -768,22 +804,71 @@ class MainActivity : AppCompatActivity() {
         result.text.clear()
         result.clearFocus()
         candidatesBox.removeAllViews()
+        clearCapturedPhoto()
         status.text = "Texto copiado. Retornando ao app anterior..."
         Toast.makeText(this, "Texto copiado. Voltando ao QField.", Toast.LENGTH_SHORT).show()
         window.decorView.postDelayed({ moveTaskToBack(true) }, 300)
     }
 
-    /** Mantém o campo de resultado visível quando o teclado virtual aparece. */
-    private fun ensureResultVisible() {
+    /** Leva o campo de edição para o topo, sem depender da detecção de sobreposição do teclado. */
+    private fun scrollResultIntoView() {
         if (!::formScroll.isInitialized || !result.hasFocus()) return
-        val visibleFrame = android.graphics.Rect()
-        window.decorView.getWindowVisibleDisplayFrame(visibleFrame)
-        val location = IntArray(2)
-        result.getLocationOnScreen(location)
-        val resultBottom = location[1] + result.height
-        val safeBottom = visibleFrame.bottom - dp(20)
-        val overflow = resultBottom - safeBottom
-        if (overflow > 0) formScroll.smoothScrollBy(0, overflow + dp(20))
+        val targetY = (result.top - dp(44)).coerceAtLeast(0)
+        formScroll.scrollTo(0, targetY)
+    }
+
+    private fun scaleForReview(src: Bitmap): Bitmap {
+        val largestSide = maxOf(src.width, src.height)
+        if (largestSide <= MAX_REVIEW_SIDE) return src
+        val factor = MAX_REVIEW_SIDE.toFloat() / largestSide
+        return Bitmap.createScaledBitmap(
+            src,
+            (src.width * factor).toInt().coerceAtLeast(1),
+            (src.height * factor).toInt().coerceAtLeast(1),
+            true
+        )
+    }
+
+    private fun showCapturedPhoto(bitmap: Bitmap) {
+        capturedPhotoBitmap = bitmap
+        capturedPhotoView.setImageBitmap(bitmap)
+        capturedPhotoView.visibility = View.VISIBLE
+        preview.visibility = View.INVISIBLE
+        focusMarker.visibility = View.GONE
+        guideBox.visibility = View.GONE
+    }
+
+    private fun clearCapturedPhoto() {
+        capturedPhotoView.setImageDrawable(null)
+        capturedPhotoBitmap = null
+        capturedPhotoView.visibility = View.GONE
+        preview.visibility = View.VISIBLE
+        focusMarker.visibility = View.GONE
+        guideBox.visibility = if (mode == METER) View.VISIBLE else View.GONE
+    }
+
+    private fun showCapturedPhotoDialog() {
+        val bitmap = capturedPhotoBitmap ?: return
+        val image = ImageView(this).apply {
+            setImageBitmap(bitmap)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val content = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(image, FrameLayout.LayoutParams(-1, -1))
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Foto capturada")
+            .setView(content)
+            .setPositiveButton("FECHAR", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.window?.setLayout(
+                (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                (resources.displayMetrics.heightPixels * 0.76f).toInt()
+            )
+        }
+        dialog.show()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -802,6 +887,7 @@ class MainActivity : AppCompatActivity() {
         private const val GUIDE_W = 0.86f
         private const val GUIDE_H = 0.44f
         private const val TIGHT_CROP_SCALE = 0.72f
+        private const val MAX_REVIEW_SIDE = 2200
         // Brilho médio (0-255) abaixo do qual a lanterna é sugerida/ligada.
         private const val DARK_LUMA = 45
         // Ex.: A13N304882, A22HW0041164, Y17K000567
