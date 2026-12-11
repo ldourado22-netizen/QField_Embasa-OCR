@@ -43,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var capture: Button
     private lateinit var focusMarker: View
     private lateinit var guideBox: View
+    private lateinit var cameraFrame: FrameLayout
     private lateinit var capturedPhotoView: ImageView
     private lateinit var torchBtn: ToggleButton
     private lateinit var candidatesBox: LinearLayout
@@ -123,7 +124,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(group)
 
         // A moldura permite mostrar o marcador no ponto tocado pelo usuário.
-        val cameraFrame = FrameLayout(this).apply {
+        cameraFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, dp(245))
             setBackgroundColor(Color.BLACK)
         }
@@ -285,26 +286,41 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(102, 102, 102))
         })
+        // A foto e o seletor ficam fora da área rolável. Só o formulário sobe
+        // quando o teclado abre, mantendo a imagem visível durante a digitação.
+        val formContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        while (root.childCount > 4) {
+            val child = root.getChildAt(4)
+            root.removeViewAt(4)
+            formContent.addView(child)
+        }
         formScroll = ScrollView(this).apply {
             isFillViewport = true
-            addView(root)
+            addView(formContent)
         }
-        setContentView(formScroll)
-        ViewCompat.setOnApplyWindowInsetsListener(formScroll) { _, insets ->
+        root.addView(formScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            val extraBottom = if (imeBottom > 0) maxOf(imeBottom, dp(240)) else 0
-            if (formScroll.paddingBottom != extraBottom) {
-                formScroll.setPadding(
-                    formScroll.paddingLeft, formScroll.paddingTop,
-                    formScroll.paddingRight, extraBottom
-                )
+            val keyboardVisible = imeBottom > 0
+            val desiredFrameHeight = dp(if (keyboardVisible) 150 else 245)
+            val frameParams = cameraFrame.layoutParams as LinearLayout.LayoutParams
+            if (frameParams.height != desiredFrameHeight) {
+                frameParams.height = desiredFrameHeight
+                cameraFrame.layoutParams = frameParams
             }
-            if (imeBottom > 0 && result.hasFocus()) {
+            // Esconde cabeçalho e seletor enquanto se edita para reservar mais
+            // altura à foto e ao resultado, sem mover a foto para fora da tela.
+            val headerVisibility = if (keyboardVisible) View.GONE else View.VISIBLE
+            root.getChildAt(0).visibility = headerVisibility
+            root.getChildAt(1).visibility = headerVisibility
+            root.getChildAt(2).visibility = headerVisibility
+            if (keyboardVisible && result.hasFocus()) {
                 formScroll.post { scrollResultIntoView() }
             }
             insets
         }
-        ViewCompat.requestApplyInsets(formScroll)
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun startCamera() {
@@ -484,8 +500,8 @@ class MainActivity : AppCompatActivity() {
         bg.execute {
             try {
                 val full = loadBitmap(file)
-                val reviewPhoto = scaleForReview(full)
                 val crop = if (meterMode) cropForMeter(full, nx, ny, pw, ph) else full
+                val reviewPhoto = scaleForReview(crop)
                 val variants = if (meterMode) {
                     // O recorte amplo tolera toque impreciso; o estreito aumenta os caracteres
                     // quando a plaqueta ocupa apenas parte da prévia.
