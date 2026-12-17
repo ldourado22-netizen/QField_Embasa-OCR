@@ -1,9 +1,11 @@
 package br.com.embasa.qfieldocr
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
@@ -25,6 +27,7 @@ import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.exifinterface.media.ExifInterface
@@ -49,6 +52,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var candidatesBox: LinearLayout
     private lateinit var formScroll: ScrollView
     private var capturedPhotoBitmap: Bitmap? = null
+    private var requestId: String? = null
+    private var capturedOutputFile: File? = null
 
     private val bg = Executors.newSingleThreadExecutor()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
@@ -69,6 +74,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val incomingRequestId = intent.data?.takeIf {
+            it.scheme == "qfieldembasa" && it.host == "ocr"
+        }?.getQueryParameter("requestId") ?: intent.getStringExtra("request_id")
+        requestId = incomingRequestId?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,80}")) }
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         buildUi()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
@@ -266,7 +275,7 @@ class MainActivity : AppCompatActivity() {
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row.addView(Button(this).apply {
-            text = "COPIAR TEXTO"
+            text = if (requestId != null) "ENVIAR AO QFIELD" else "COPIAR TEXTO"
             setOnClickListener { copyText() }
         }, LinearLayout.LayoutParams(0, dp(52), 1f))
         row.addView(Button(this).apply {
@@ -274,6 +283,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 result.text.clear()
                 candidatesBox.removeAllViews()
+                discardOutputPhoto()
                 clearCapturedPhoto()
                 status.text = "Campo limpo."
             }
@@ -473,13 +483,19 @@ class MainActivity : AppCompatActivity() {
         candidatesBox.removeAllViews()
         result.text.clear()
         status.text = "Fotografando..."
-        val file = File(cacheDir, "ocr_${System.currentTimeMillis()}.jpg")
+        discardOutputPhoto()
+        val file = if (requestId != null) {
+            val shareDir = File(cacheDir, "qfield_return").apply { mkdirs() }
+            File(shareDir, "capture_${requestId}.jpg")
+        } else File(cacheDir, "ocr_${System.currentTimeMillis()}.jpg")
+        capturedOutputFile = file
         val options = ImageCapture.OutputFileOptions.Builder(file).build()
         cameraCapture.takePicture(options, ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) = recognize(file)
                 override fun onError(exc: ImageCaptureException) {
                     file.delete()
+                    capturedOutputFile = null
                     capture.isEnabled = true
                     status.text = "Falha na captura: ${exc.localizedMessage}"
                 }
@@ -512,13 +528,14 @@ class MainActivity : AppCompatActivity() {
                     )
                     makeVariants(crop) + makeVariants(tightCrop)
                 } else listOf(crop)
-                file.delete()
+                if (requestId == null) file.delete()
                 runOnUiThread {
                     showCapturedPhoto(reviewPhoto)
                     runOcr(variants, meterMode)
                 }
             } catch (t: Throwable) {
                 file.delete()
+                capturedOutputFile = null
                 runOnUiThread {
                     capture.isEnabled = true
                     status.text = "Não foi possível processar a imagem: ${t.localizedMessage}"
@@ -813,6 +830,10 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Não há texto para copiar.", Toast.LENGTH_SHORT).show()
             return
         }
+        if (requestId != null) {
+            returnToQField(text.trim())
+            return
+        }
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Texto OCR", text.trim()))
         val inputMethodManager = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -824,6 +845,40 @@ class MainActivity : AppCompatActivity() {
         status.text = "Texto copiado. Retornando ao app anterior..."
         Toast.makeText(this, "Texto copiado. Voltando ao QField.", Toast.LENGTH_SHORT).show()
         window.decorView.postDelayed({ moveTaskToBack(true) }, 300)
+    }
+
+    private fun returnToQField(text: String) {
+        val currentRequestId = requestId ?: return
+        val imageFile = capturedOutputFile
+        if (imageFile == null || !imageFile.isFile) {
+            Toast.makeText(this, "A foto original não está disponível. Faça uma nova captura.", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val photoUri = FileProvider.getUriForFile(
+                this, "$packageName.ocrfiles", imageFile
+            )
+            val resultData = Intent().apply {
+                putExtra("request_id", currentRequestId)
+                putExtra("ocr_text", text)
+                putExtra("photo_uri", photoUri.toString())
+                clipData = ClipData.newUri(contentResolver, "Foto do hidrômetro", photoUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            setResult(Activity.RESULT_OK, resultData)
+            capturedOutputFile = null // QField copia o conteúdo enquanto a permissão URI estiver vigente.
+            result.text.clear()
+            candidatesBox.removeAllViews()
+            clearCapturedPhoto()
+            finish()
+        } catch (error: Exception) {
+            Toast.makeText(this, "Não foi possível devolver a foto: ${error.localizedMessage}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun discardOutputPhoto() {
+        capturedOutputFile?.delete()
+        capturedOutputFile = null
     }
 
     /** Leva o campo de edição para o topo, sem depender da detecção de sobreposição do teclado. */
@@ -891,6 +946,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         provider?.unbindAll()
+        capturedOutputFile?.delete()
         bg.shutdown()
         analysisExecutor.shutdown()
         super.onDestroy()
