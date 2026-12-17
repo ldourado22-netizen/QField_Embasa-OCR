@@ -27,5 +27,14 @@
                 <data android:scheme="qfieldembasa" android:host="ocr"/>
             </intent-filter>
         </activity>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.ocrfiles"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/ocr_file_paths"/>
+        </provider>
     </application>
 </manifest>
