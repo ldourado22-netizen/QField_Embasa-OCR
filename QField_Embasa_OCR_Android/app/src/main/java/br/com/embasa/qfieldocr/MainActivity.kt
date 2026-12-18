@@ -36,6 +36,7 @@ import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -48,17 +49,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var guideBox: View
     private lateinit var cameraFrame: FrameLayout
     private lateinit var capturedPhotoView: ImageView
+    private lateinit var captureFacade: Button
+    private lateinit var facadeThumb: ImageView
+    private lateinit var facadeStatus: TextView
     private lateinit var torchBtn: ToggleButton
     private lateinit var candidatesBox: LinearLayout
     private lateinit var formScroll: ScrollView
     private var capturedPhotoBitmap: Bitmap? = null
+    private var capturedFacadeBitmap: Bitmap? = null
     private var requestId: String? = null
     private var capturedOutputFile: File? = null
+    private var capturedFacadeOutputFile: File? = null
 
     private val bg = Executors.newSingleThreadExecutor()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var lastLumaCheck = 0L
     private var manualTorch = false
+    private var facadeCaptureInProgress = false
 
     private var imageCapture: ImageCapture? = null
     private var provider: ProcessCameraProvider? = null
@@ -232,6 +239,35 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { takePhoto() }
         }
         root.addView(capture)
+
+        captureFacade = Button(this).apply {
+            text = "FOTOGRAFAR FACHADA (OPCIONAL)"
+            visibility = if (requestId != null) View.VISIBLE else View.GONE
+            isEnabled = false
+            setOnClickListener { takeFacadePhoto() }
+        }
+        root.addView(captureFacade)
+        val facadeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = if (requestId != null) View.VISIBLE else View.GONE
+        }
+        facadeThumb = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(68))
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            contentDescription = "Prévia opcional da foto da fachada"
+            setOnClickListener { showFacadePhotoDialog() }
+        }
+        facadeStatus = TextView(this).apply {
+            text = "Sem foto de fachada. A captura é opcional e não passa por OCR."
+            textSize = 12f
+            setTextColor(Color.DKGRAY)
+            setPadding(dp(8), 0, 0, 0)
+        }
+        facadeRow.addView(facadeThumb)
+        facadeRow.addView(facadeStatus, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(facadeRow)
 
         status = TextView(this).apply {
             text = "Enquadre o texto, toque sobre ele para focar e fotografe."
@@ -502,6 +538,94 @@ class MainActivity : AppCompatActivity() {
             })
     }
 
+    /** Captura a fachada separadamente, sem passar a imagem pelo pipeline de OCR. */
+    private fun takeFacadePhoto() {
+        if (requestId == null || capturedOutputFile?.isFile != true) {
+            facadeStatus.text = "Faça primeiro a captura do hidrômetro."
+            return
+        }
+        val cameraCapture = imageCapture ?: run {
+            facadeStatus.text = "Câmera ainda não está pronta."
+            return
+        }
+
+        capturedFacadeOutputFile?.delete()
+        capturedFacadeOutputFile = null
+        capturedFacadeBitmap = null
+        facadeThumb.setImageDrawable(null)
+        facadeThumb.visibility = View.GONE
+        capture.isEnabled = false
+        captureFacade.isEnabled = false
+        facadeCaptureInProgress = true
+        facadeStatus.text = "Fotografando a fachada..."
+        capturedPhotoView.visibility = View.GONE
+        preview.visibility = View.VISIBLE
+        focusMarker.visibility = View.GONE
+        guideBox.visibility = View.GONE
+
+        val file = File(cacheDir, "qfield_return/facade_${requestId}.jpg")
+        file.parentFile?.mkdirs()
+        file.delete()
+        cameraCapture.takePicture(
+            ImageCapture.OutputFileOptions.Builder(file).build(),
+            ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    bg.execute {
+                        try {
+                            val full = loadBitmap(file)
+                            val review = scaleForReview(full)
+                            val compact = saveCompactPhoto(full, file)
+                            runOnUiThread {
+                                capturedFacadeOutputFile = compact
+                                capturedFacadeBitmap = review
+                                facadeThumb.setImageBitmap(review)
+                                facadeThumb.visibility = View.VISIBLE
+                                facadeStatus.text = "Fachada registrada. Toque na miniatura para conferir; sem OCR."
+                                captureFacade.text = "REFAZER FOTO DA FACHADA"
+                                restoreMeterPhotoAfterFacade()
+                                facadeCaptureInProgress = false
+                                capture.isEnabled = true
+                                captureFacade.isEnabled = capturedOutputFile?.isFile == true
+                            }
+                        } catch (error: Throwable) {
+                            file.delete()
+                            runOnUiThread {
+                                facadeStatus.text = "Não foi possível preparar a fachada: ${error.localizedMessage}"
+                                restoreMeterPhotoAfterFacade()
+                                facadeCaptureInProgress = false
+                                capture.isEnabled = true
+                                captureFacade.isEnabled = capturedOutputFile?.isFile == true
+                            }
+                        }
+                    }
+                }
+
+                override fun onError(exc: ImageCaptureException) {
+                    file.delete()
+                    facadeStatus.text = "Falha ao fotografar a fachada: ${exc.localizedMessage}"
+                    restoreMeterPhotoAfterFacade()
+                    facadeCaptureInProgress = false
+                    capture.isEnabled = true
+                    captureFacade.isEnabled = capturedOutputFile?.isFile == true
+                }
+            }
+        )
+    }
+
+    private fun restoreMeterPhotoAfterFacade() {
+        val meterPhoto = capturedPhotoBitmap
+        if (meterPhoto != null) {
+            capturedPhotoView.setImageBitmap(meterPhoto)
+            capturedPhotoView.visibility = View.VISIBLE
+            preview.visibility = View.INVISIBLE
+        } else {
+            capturedPhotoView.visibility = View.GONE
+            preview.visibility = View.VISIBLE
+            guideBox.visibility = if (mode == METER) View.VISIBLE else View.GONE
+        }
+    }
+
     // ------------------------------------------------------------------
     // Pipeline de OCR: foto -> recorte -> várias versões -> ML Kit -> candidatos
     // ------------------------------------------------------------------
@@ -516,8 +640,11 @@ class MainActivity : AppCompatActivity() {
         bg.execute {
             try {
                 val full = loadBitmap(file)
-                val crop = if (meterMode) cropForMeter(full, nx, ny, pw, ph) else full
-                val reviewPhoto = scaleForReview(crop)
+                val photoCrop = if (meterMode) {
+                    cropForMeter(full, nx, ny, pw, ph, applyOcrScale = false)
+                } else full
+                val crop = if (meterMode) scaleForOcr(photoCrop) else photoCrop
+                val reviewPhoto = scaleForReview(photoCrop)
                 val variants = if (meterMode) {
                     // O recorte amplo tolera toque impreciso; o estreito aumenta os caracteres
                     // quando a plaqueta ocupa apenas parte da prévia.
@@ -528,8 +655,10 @@ class MainActivity : AppCompatActivity() {
                     )
                     makeVariants(crop) + makeVariants(tightCrop)
                 } else listOf(crop)
+                val returnPhoto = if (requestId != null) saveCompactPhoto(photoCrop, file) else null
                 if (requestId == null) file.delete()
                 runOnUiThread {
+                    if (returnPhoto != null) capturedOutputFile = returnPhoto
                     showCapturedPhoto(reviewPhoto)
                     runOcr(variants, meterMode)
                 }
@@ -556,7 +685,7 @@ class MainActivity : AppCompatActivity() {
                     pending--
                     if (pending == 0) {
                         recognizer.close()
-                        capture.isEnabled = true
+                        capture.isEnabled = !facadeCaptureInProgress
                         showResults(results.filterNotNull(), meterMode)
                     }
                 }
@@ -630,15 +759,23 @@ class MainActivity : AppCompatActivity() {
         pw: Int,
         ph: Int,
         cropW: Float = GUIDE_W,
-        cropH: Float = GUIDE_H
+        cropH: Float = GUIDE_H,
+        applyOcrScale: Boolean = true
     ): Bitmap {
-        if (pw <= 0 || ph <= 0) return scaleForOcr(src)
         val cx = nx ?: 0.5f
         val cy = ny ?: 0.5f
         val l = (cx - cropW / 2f).coerceIn(0f, 1f - cropW)
         val t = (cy - cropH / 2f).coerceIn(0f, 1f - cropH)
         val iw = src.width.toFloat()
         val ih = src.height.toFloat()
+        if (pw <= 0 || ph <= 0) {
+            val x0 = (l * iw).toInt().coerceIn(0, src.width - 2)
+            val y0 = (t * ih).toInt().coerceIn(0, src.height - 2)
+            val x1 = ((l + cropW) * iw).toInt().coerceIn(x0 + 1, src.width)
+            val y1 = ((t + cropH) * ih).toInt().coerceIn(y0 + 1, src.height)
+            val fallbackCrop = Bitmap.createBitmap(src, x0, y0, x1 - x0, y1 - y0)
+            return if (applyOcrScale) scaleForOcr(fallbackCrop) else fallbackCrop
+        }
         val imageAspect = iw / ih
         val previewAspect = pw.toFloat() / ph
         fun mx(v: Float) = if (imageAspect > previewAspect) {
@@ -653,7 +790,8 @@ class MainActivity : AppCompatActivity() {
         val y0 = (my(t) * ih).toInt().coerceIn(0, src.height - 2)
         val x1 = (mx(l + cropW) * iw).toInt().coerceIn(x0 + 1, src.width)
         val y1 = (my(t + cropH) * ih).toInt().coerceIn(y0 + 1, src.height)
-        return scaleForOcr(Bitmap.createBitmap(src, x0, y0, x1 - x0, y1 - y0))
+        val crop = Bitmap.createBitmap(src, x0, y0, x1 - x0, y1 - y0)
+        return if (applyOcrScale) scaleForOcr(crop) else crop
     }
 
     private fun scaleForOcr(b: Bitmap): Bitmap {
@@ -858,15 +996,22 @@ class MainActivity : AppCompatActivity() {
             val photoUri = FileProvider.getUriForFile(
                 this, "$packageName.ocrfiles", imageFile
             )
+            val facadeUri = capturedFacadeOutputFile?.takeIf { it.isFile }?.let { file ->
+                runCatching { FileProvider.getUriForFile(this, "$packageName.ocrfiles", file) }.getOrNull()
+            }
             val resultData = Intent().apply {
                 putExtra("request_id", currentRequestId)
                 putExtra("ocr_text", text)
                 putExtra("photo_uri", photoUri.toString())
-                clipData = ClipData.newUri(contentResolver, "Foto do hidrômetro", photoUri)
+                if (facadeUri != null) putExtra("facade_photo_uri", facadeUri.toString())
+                clipData = ClipData.newUri(contentResolver, "Foto do hidrômetro", photoUri).apply {
+                    if (facadeUri != null) addItem(ClipData.Item(facadeUri))
+                }
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             setResult(Activity.RESULT_OK, resultData)
             capturedOutputFile = null // QField copia o conteúdo enquanto a permissão URI estiver vigente.
+            capturedFacadeOutputFile = null
             result.text.clear()
             candidatesBox.removeAllViews()
             clearCapturedPhoto()
@@ -879,6 +1024,16 @@ class MainActivity : AppCompatActivity() {
     private fun discardOutputPhoto() {
         capturedOutputFile?.delete()
         capturedOutputFile = null
+        capturedFacadeOutputFile?.delete()
+        capturedFacadeOutputFile = null
+        capturedFacadeBitmap = null
+        if (::facadeThumb.isInitialized) {
+            facadeThumb.setImageDrawable(null)
+            facadeThumb.visibility = View.GONE
+            facadeStatus.text = "Sem foto de fachada. A captura é opcional e não passa por OCR."
+            captureFacade.text = "FOTOGRAFAR FACHADA (OPCIONAL)"
+            captureFacade.isEnabled = false
+        }
     }
 
     /** Leva o campo de edição para o topo, sem depender da detecção de sobreposição do teclado. */
@@ -900,8 +1055,41 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    /** Salva para o QField só o recorte útil, reduzido e comprimido em JPEG. */
+    private fun saveCompactPhoto(src: Bitmap, sourceFile: File): File {
+        val largestSide = maxOf(src.width, src.height)
+        val storedBitmap = if (largestSide <= MAX_STORED_PHOTO_SIDE) src else {
+            val factor = MAX_STORED_PHOTO_SIDE.toFloat() / largestSide
+            Bitmap.createScaledBitmap(
+                src,
+                (src.width * factor).toInt().coerceAtLeast(1),
+                (src.height * factor).toInt().coerceAtLeast(1),
+                true
+            )
+        }
+        val output = File(sourceFile.parentFile, "${sourceFile.nameWithoutExtension}_qfield.jpg")
+        val temporary = File(sourceFile.parentFile, "${output.name}.part")
+        FileOutputStream(temporary).use { stream ->
+            if (!storedBitmap.compress(Bitmap.CompressFormat.JPEG, STORED_PHOTO_JPEG_QUALITY, stream)) {
+                throw IllegalStateException("Não foi possível compactar a foto para o QField.")
+            }
+            stream.flush()
+        }
+        if (output.exists() && !output.delete()) {
+            temporary.delete()
+            throw IllegalStateException("Não foi possível substituir a foto compactada anterior.")
+        }
+        if (!temporary.renameTo(output)) {
+            temporary.delete()
+            throw IllegalStateException("Não foi possível concluir a gravação da foto compactada.")
+        }
+        sourceFile.delete()
+        return output
+    }
+
     private fun showCapturedPhoto(bitmap: Bitmap) {
         capturedPhotoBitmap = bitmap
+        if (::captureFacade.isInitialized) captureFacade.isEnabled = requestId != null && capturedOutputFile?.isFile == true
         capturedPhotoView.setImageBitmap(bitmap)
         capturedPhotoView.visibility = View.VISIBLE
         preview.visibility = View.INVISIBLE
@@ -916,6 +1104,21 @@ class MainActivity : AppCompatActivity() {
         preview.visibility = View.VISIBLE
         focusMarker.visibility = View.GONE
         guideBox.visibility = if (mode == METER) View.VISIBLE else View.GONE
+    }
+
+    private fun showFacadePhotoDialog() {
+        val bitmap = capturedFacadeBitmap ?: return
+        val image = ImageView(this).apply {
+            setImageBitmap(bitmap)
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.BLACK)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Foto da fachada — conferência")
+            .setView(image)
+            .setPositiveButton("FECHAR", null)
+            .show()
     }
 
     private fun showCapturedPhotoDialog() {
@@ -947,6 +1150,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         provider?.unbindAll()
         capturedOutputFile?.delete()
+        capturedFacadeOutputFile?.delete()
         bg.shutdown()
         analysisExecutor.shutdown()
         super.onDestroy()
@@ -960,6 +1164,8 @@ class MainActivity : AppCompatActivity() {
         private const val GUIDE_H = 0.44f
         private const val TIGHT_CROP_SCALE = 0.72f
         private const val MAX_REVIEW_SIDE = 2200
+        private const val MAX_STORED_PHOTO_SIDE = 1600
+        private const val STORED_PHOTO_JPEG_QUALITY = 82
         // Brilho médio (0-255) abaixo do qual a lanterna é sugerida/ligada.
         private const val DARK_LUMA = 45
         // Ex.: A13N304882, A22HW0041164, Y17K000567
