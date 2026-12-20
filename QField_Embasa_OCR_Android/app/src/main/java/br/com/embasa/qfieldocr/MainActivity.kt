@@ -444,7 +444,7 @@ class MainActivity : AppCompatActivity() {
         imageCapture = captureUseCase
         // Compartilha o recorte da tela com a captura para que a foto corresponda
         // ao enquadramento visível durante a foto da fachada.
-        val useCaseGroup = UseCaseGroup.Builder()
+        val useCaseGroupBuilder = UseCaseGroup.Builder()
             .setViewPort(viewPort)
             .addUseCase(cameraPreview)
             .addUseCase(captureUseCase)
@@ -473,9 +473,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 proxy.close()
             }
-            useCaseGroup.addUseCase(analysis)
+            useCaseGroupBuilder.addUseCase(analysis)
         }
-        camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, useCaseGroup)
+        camera = p.bindToLifecycle(
+            this,
+            CameraSelector.DEFAULT_BACK_CAMERA,
+            useCaseGroupBuilder.build()
+        )
         status.text = "Câmera pronta. Toque sobre a plaqueta para ajustar o foco."
     }
 
