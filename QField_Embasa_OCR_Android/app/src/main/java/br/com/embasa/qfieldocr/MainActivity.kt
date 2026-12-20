@@ -76,7 +76,6 @@ class MainActivity : AppCompatActivity() {
     private var imageCapture: ImageCapture? = null
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
-    private var mode = METER
     // Posição do toque, normalizada em relação à área visível da câmera.
     private var focusXNorm: Float? = null
     private var focusYNorm: Float? = null
@@ -110,78 +109,10 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(0, 107, 145))
         })
-        root.addView(TextView(this).apply {
-            text = "Reconhecimento de texto sem internet"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(Color.DKGRAY)
-        })
-
-        val group = RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        val meter = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = "Hidrômetro"
-            setTextColor(Color.BLACK)
-            isChecked = true
-        }
-        val general = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = "Texto geral"
-            setTextColor(Color.BLACK)
-        }
-        group.addView(meter)
-        group.addView(general)
-        group.setOnCheckedChangeListener { _, checked ->
-            mode = if (checked == meter.id) METER else GENERAL
-            guideBox.visibility = if (mode == METER && capturedPhotoBitmap == null) View.VISIBLE else View.GONE
-            status.text = if (mode == METER) {
-                "Modo Hidrômetro: toque sobre o código para ajustar o foco."
-            } else {
-                "Modo Texto geral: toque no texto para ajustar o foco."
-            }
-        }
-        root.addView(group)
-
         recordTypeButtons = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.VISIBLE
         }
-        recordTypeButtons.addView(TextView(this).apply {
-            text = "Tipo de registro — toque em uma opção:"
-            textSize = 14f
-            setTextColor(Color.rgb(34, 34, 34))
-            setPadding(0, dp(3), 0, dp(2))
-        })
-        if (requestId == null) {
-            recordTypeButtons.addView(TextView(this).apply {
-                text = "Para gravar o status e o cartão na feição, abra o app pelo formulário do QField."
-                textSize = 12f
-                setTextColor(Color.DKGRAY)
-            })
-        }
-        val ocrButton = Button(this).apply {
-            text = "Leitura do hidrômetro (OCR)"
-            isAllCaps = false
-            setOnClickListener {
-                if (noMeterStatus != null) {
-                    noMeterStatus = null
-                    clearMeterCapture()
-                    result.text.clear()
-                    candidatesBox.removeAllViews()
-                    result.isFocusable = true
-                    result.isFocusableInTouchMode = true
-                    capture.text = "FOTOGRAFAR E RECONHECER"
-                }
-                meter.isChecked = true
-                group.visibility = View.VISIBLE
-                updateRecordStatusButtons(null)
-                status.text = "Modo Hidrômetro: toque sobre o código para ajustar o foco."
-            }
-        }
-        recordTypeButtons.addView(ocrButton, LinearLayout.LayoutParams(-1, dp(44)))
         listOf("S/Lig", "S/Hidr", "S/Acesso", "Suprimida").chunked(2).forEach { rowOptions ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -192,8 +123,6 @@ class MainActivity : AppCompatActivity() {
                     isAllCaps = false
                     setOnClickListener {
                         noMeterStatus = selected
-                        meter.isChecked = true
-                        group.visibility = View.GONE
                         clearMeterCapture()
                         candidatesBox.removeAllViews()
                         result.setText(selected)
@@ -212,8 +141,6 @@ class MainActivity : AppCompatActivity() {
             }
             recordTypeButtons.addView(row, LinearLayout.LayoutParams(-1, -2))
         }
-        root.addView(recordTypeButtons)
-
         // A moldura permite mostrar o marcador no ponto tocado pelo usuário.
         cameraFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, dp(245))
@@ -324,6 +251,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { handleFacadeCaptureButton() }
         }
         root.addView(captureFacade)
+        root.addView(recordTypeButtons)
         val facadeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -347,7 +275,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(facadeRow)
 
         status = TextView(this).apply {
-            text = "Enquadre o texto, toque sobre ele para focar e fotografe."
+            text = "Enquadre o hidrômetro, toque sobre a numeração para focar e fotografe."
             textSize = 13f
             setTextColor(Color.rgb(55, 55, 55))
             setPadding(0, dp(5), 0, dp(5))
@@ -363,7 +291,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(HorizontalScrollView(this).apply { addView(candidatesBox) })
 
         root.addView(TextView(this).apply {
-            text = "Resultado (leitura ou situação selecionada):"
+            text = "Resultado do hidrômetro:"
             textSize = 14f
             setTextColor(Color.rgb(34, 34, 34))
         })
@@ -396,7 +324,6 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 noMeterStatus = null
                 updateRecordStatusButtons(null)
-                group.visibility = View.VISIBLE
                 result.isFocusable = true
                 result.isFocusableInTouchMode = true
                 capture.text = "FOTOGRAFAR E RECONHECER"
@@ -415,12 +342,12 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(102, 102, 102))
         })
-        // A foto e os botões de tipo de registro ficam fora da área rolável. Só o formulário sobe
-        // quando o teclado abre, mantendo a imagem visível durante a digitação.
+        // Mantém câmera e botões de situação visíveis. O restante do formulário rola
+        // quando o teclado abre, sem tirar a foto de conferência da tela.
         val formContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        while (root.childCount > 4) {
-            val child = root.getChildAt(4)
-            root.removeViewAt(4)
+        while (root.childCount > 7) {
+            val child = root.getChildAt(7)
+            root.removeViewAt(7)
             formContent.addView(child)
         }
         formScroll = ScrollView(this).apply {
@@ -438,13 +365,13 @@ class MainActivity : AppCompatActivity() {
                 frameParams.height = desiredFrameHeight
                 cameraFrame.layoutParams = frameParams
             }
-            // Esconde cabeçalho e botões enquanto se edita para reservar mais
-            // altura à foto e ao resultado, sem mover a foto para fora da tela.
-            val headerVisibility = if (keyboardVisible) View.GONE else View.VISIBLE
-            root.getChildAt(0).visibility = headerVisibility
-            root.getChildAt(1).visibility = headerVisibility
-            root.getChildAt(2).visibility = if (noMeterStatus != null) View.GONE else headerVisibility
-            root.getChildAt(3).visibility = headerVisibility
+            // Ao editar, preserva a prévia e recolhe os controles superiores.
+            root.getChildAt(0).visibility = if (keyboardVisible) View.GONE else View.VISIBLE
+            root.getChildAt(2).visibility = if (keyboardVisible) View.GONE else View.VISIBLE
+            root.getChildAt(3).visibility = if (keyboardVisible) View.GONE else View.VISIBLE
+            root.getChildAt(4).visibility = if (keyboardVisible) View.GONE else View.VISIBLE
+            root.getChildAt(5).visibility = if (keyboardVisible) View.GONE else View.VISIBLE
+            root.getChildAt(6).visibility = if (keyboardVisible) View.GONE else View.VISIBLE
             if (keyboardVisible && result.hasFocus()) {
                 formScroll.post { scrollResultIntoView() }
             }
@@ -468,16 +395,8 @@ class MainActivity : AppCompatActivity() {
         future.addListener({
             try {
                 provider = future.get()
-                try {
-                    bindUseCases(withAnalysis = true)
-                } catch (_: Exception) {
-                    // Alguns aparelhos não suportam 3 casos de uso ao mesmo tempo.
-                    bindUseCases(withAnalysis = false)
-                }
-                if (torchBtn.isChecked) setTorch(true)
-                status.text = "Câmera pronta. Toque sobre a plaqueta para focar."
-                if (::captureFacade.isInitialized) {
-                    captureFacade.isEnabled = requestId != null
+                preview.post {
+                    bindCameraWithFallback()
                 }
             } catch (e: Exception) {
                 status.text = "Erro ao iniciar câmera: ${e.localizedMessage}"
@@ -485,17 +404,52 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun bindCameraWithFallback(retriesLeft: Int = 30) {
+        if (preview.width <= 0 || preview.height <= 0 || preview.viewPort == null) {
+            if (retriesLeft <= 0) {
+                status.text = "A prévia da câmera não ficou pronta. Feche e abra o app novamente."
+            } else {
+                preview.postDelayed({ bindCameraWithFallback(retriesLeft - 1) }, 100)
+            }
+            return
+        }
+        try {
+            bindUseCases(withAnalysis = true)
+        } catch (_: Exception) {
+            // Alguns aparelhos não suportam 3 casos de uso ao mesmo tempo.
+            try {
+                bindUseCases(withAnalysis = false)
+            } catch (e: Exception) {
+                status.text = "Erro ao configurar câmera: ${e.localizedMessage}"
+            }
+        }
+        if (torchBtn.isChecked) setTorch(true)
+        if (::captureFacade.isInitialized) {
+            captureFacade.isEnabled = requestId != null && imageCapture != null
+        }
+    }
+
     private fun bindUseCases(withAnalysis: Boolean) {
         val p = provider ?: return
+        val viewPort = preview.viewPort ?: throw IllegalStateException(
+            "Prévia da câmera ainda não está pronta. Tente novamente."
+        )
         val cameraPreview = Preview.Builder().build().also {
             it.setSurfaceProvider(preview.surfaceProvider)
         }
-        imageCapture = ImageCapture.Builder()
+        val captureUseCase = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .setFlashMode(ImageCapture.FLASH_MODE_OFF) // a lanterna contínua é melhor que o flash (menos reflexo)
             .build()
+        imageCapture = captureUseCase
+        // Compartilha o recorte da tela com a captura para que a foto corresponda
+        // ao enquadramento visível durante a foto da fachada.
+        val useCaseGroup = UseCaseGroup.Builder()
+            .setViewPort(viewPort)
+            .addUseCase(cameraPreview)
+            .addUseCase(captureUseCase)
         p.unbindAll()
-        camera = if (withAnalysis) {
+        if (withAnalysis) {
             // Mede o brilho da prévia para sugerir/ligar a lanterna em locais escuros.
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -519,10 +473,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 proxy.close()
             }
-            p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, cameraPreview, imageCapture, analysis)
-        } else {
-            p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, cameraPreview, imageCapture)
+            useCaseGroup.addUseCase(analysis)
         }
+        camera = p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, useCaseGroup)
+        status.text = "Câmera pronta. Toque sobre a plaqueta para ajustar o foco."
     }
 
     private fun setTorch(on: Boolean) {
@@ -617,7 +571,7 @@ class MainActivity : AppCompatActivity() {
         if (::preview.isInitialized) preview.visibility = View.VISIBLE
         if (::focusMarker.isInitialized) focusMarker.visibility = View.GONE
         if (::guideBox.isInitialized) {
-            guideBox.visibility = if (mode == METER && noMeterStatus == null) View.VISIBLE else View.GONE
+            guideBox.visibility = if (noMeterStatus == null) View.VISIBLE else View.GONE
         }
         if (::captureFacade.isInitialized) {
             captureFacade.isEnabled = requestId != null && camera != null && !facadeCaptureInProgress
@@ -820,7 +774,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             capturedPhotoView.visibility = View.GONE
             preview.visibility = View.VISIBLE
-            guideBox.visibility = if (mode == METER) View.VISIBLE else View.GONE
+            guideBox.visibility = View.VISIBLE
         }
     }
 
@@ -830,7 +784,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun recognize(file: File) {
         status.text = "Preparando imagem..."
-        val meterMode = mode == METER
         val nx = focusXNorm
         val ny = focusYNorm
         val pw = preview.width
@@ -838,27 +791,23 @@ class MainActivity : AppCompatActivity() {
         bg.execute {
             try {
                 val full = loadBitmap(file)
-                val photoCrop = if (meterMode) {
-                    cropForMeter(full, nx, ny, pw, ph, applyOcrScale = false)
-                } else full
-                val crop = if (meterMode) scaleForOcr(photoCrop) else photoCrop
+                val photoCrop = cropForMeter(full, nx, ny, pw, ph, applyOcrScale = false)
+                val crop = scaleForOcr(photoCrop)
                 val reviewPhoto = scaleForReview(photoCrop)
-                val variants = if (meterMode) {
-                    // O recorte amplo tolera toque impreciso; o estreito aumenta os caracteres
-                    // quando a plaqueta ocupa apenas parte da prévia.
-                    val tightCrop = cropForMeter(
-                        full, nx, ny, pw, ph,
-                        GUIDE_W * TIGHT_CROP_SCALE,
-                        GUIDE_H * TIGHT_CROP_SCALE
-                    )
-                    makeVariants(crop) + makeVariants(tightCrop)
-                } else listOf(crop)
+                // O recorte amplo tolera toque impreciso; o estreito amplia os caracteres
+                // quando a plaqueta ocupa apenas parte da prévia.
+                val tightCrop = cropForMeter(
+                    full, nx, ny, pw, ph,
+                    GUIDE_W * TIGHT_CROP_SCALE,
+                    GUIDE_H * TIGHT_CROP_SCALE
+                )
+                val variants = makeVariants(crop) + makeVariants(tightCrop)
                 val returnPhoto = if (requestId != null) saveCompactPhoto(photoCrop, file) else null
                 if (requestId == null) file.delete()
                 runOnUiThread {
                     if (returnPhoto != null) capturedOutputFile = returnPhoto
                     showCapturedPhoto(reviewPhoto)
-                    runOcr(variants, meterMode)
+                    runOcr(variants)
                 }
             } catch (t: Throwable) {
                 file.delete()
@@ -871,7 +820,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runOcr(variants: List<Bitmap>, meterMode: Boolean) {
+    private fun runOcr(variants: List<Bitmap>) {
         status.text = "Reconhecendo no próprio celular (${variants.size} versões da imagem)..."
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         val results = arrayOfNulls<Text>(variants.size)
@@ -884,21 +833,15 @@ class MainActivity : AppCompatActivity() {
                     if (pending == 0) {
                         recognizer.close()
                         capture.isEnabled = !facadeCaptureInProgress
-                        showResults(results.filterNotNull(), meterMode)
+                        showResults(results.filterNotNull())
                     }
                 }
         }
     }
 
-    private fun showResults(texts: List<Text>, meterMode: Boolean) {
+    private fun showResults(texts: List<Text>) {
         if (texts.isEmpty() || texts.all { it.text.isBlank() }) {
             status.text = "Nenhum texto encontrado. Toque na foto para ampliar e confira o enquadramento."
-            return
-        }
-        if (!meterMode) {
-            result.setText(texts.first().text.trim())
-            result.setSelection(result.text.length)
-            status.text = "Confira o texto na foto e corrija antes de copiar."
             return
         }
         val ranked = rankCandidates(texts)
@@ -1315,7 +1258,7 @@ class MainActivity : AppCompatActivity() {
         capturedPhotoView.visibility = View.GONE
         preview.visibility = View.VISIBLE
         focusMarker.visibility = View.GONE
-        guideBox.visibility = if (mode == METER) View.VISIBLE else View.GONE
+        guideBox.visibility = View.VISIBLE
     }
 
     private fun showFacadePhotoDialog() {
@@ -1369,8 +1312,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val METER = 0
-        private const val GENERAL = 1
         // Área analisada, em fração da prévia (a moldura branca usa os mesmos valores).
         private const val GUIDE_W = 0.86f
         private const val GUIDE_H = 0.44f
