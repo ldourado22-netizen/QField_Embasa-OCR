@@ -10,8 +10,11 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.SystemClock
@@ -45,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var result: EditText
     private lateinit var status: TextView
     private lateinit var capture: Button
+    private lateinit var recordTypeSpinner: Spinner
     private lateinit var focusMarker: View
     private lateinit var guideBox: View
     private lateinit var cameraFrame: FrameLayout
@@ -66,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var lastLumaCheck = 0L
     private var manualTorch = false
     private var facadeCaptureInProgress = false
+    private var noMeterStatus: String? = null
 
     private var imageCapture: ImageCapture? = null
     private var provider: ProcessCameraProvider? = null
@@ -138,6 +143,51 @@ class MainActivity : AppCompatActivity() {
             }
         }
         root.addView(group)
+
+        recordTypeSpinner = Spinner(this).apply {
+            visibility = if (requestId != null) View.VISIBLE else View.GONE
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("Leitura do hidrômetro (OCR)", "S/Lig", "S/Hidr", "S/Acesso", "Suprimida")
+            )
+        }
+        root.addView(recordTypeSpinner)
+        recordTypeSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val previousStatus = noMeterStatus
+                if (position == 0) {
+                    if (previousStatus != null) {
+                        noMeterStatus = null
+                        clearMeterCapture()
+                        result.text.clear()
+                        candidatesBox.removeAllViews()
+                        result.isFocusable = true
+                        result.isFocusableInTouchMode = true
+                        capture.text = "FOTOGRAFAR E RECONHECER"
+                        status.text = "Modo Hidrômetro: toque sobre o código para ajustar o foco."
+                    }
+                    group.visibility = View.VISIBLE
+                    return
+                }
+
+                val selected = listOf("S/Lig", "S/Hidr", "S/Acesso", "Suprimida").getOrNull(position - 1) ?: return
+                if (selected == previousStatus) return
+                noMeterStatus = selected
+                meter.isChecked = true
+                group.visibility = View.GONE
+                clearMeterCapture()
+                candidatesBox.removeAllViews()
+                result.setText(selected)
+                result.setSelection(result.text.length)
+                result.isFocusable = false
+                result.isFocusableInTouchMode = false
+                capture.text = "GERAR FOTO DO STATUS"
+                status.text = "Situação $selected selecionada. Toque em GERAR FOTO DO STATUS; não será executado OCR."
+            }
+        }
 
         // A moldura permite mostrar o marcador no ponto tocado pelo usuário.
         cameraFrame = FrameLayout(this).apply {
@@ -236,7 +286,9 @@ class MainActivity : AppCompatActivity() {
 
         capture = Button(this).apply {
             text = "FOTOGRAFAR E RECONHECER"
-            setOnClickListener { takePhoto() }
+            setOnClickListener {
+                if (noMeterStatus != null) createStatusPlaceholder() else takePhoto()
+            }
         }
         root.addView(capture)
 
@@ -244,7 +296,7 @@ class MainActivity : AppCompatActivity() {
             text = "FOTOGRAFAR FACHADA (OPCIONAL)"
             visibility = if (requestId != null) View.VISIBLE else View.GONE
             isEnabled = false
-            setOnClickListener { takeFacadePhoto() }
+            setOnClickListener { handleFacadeCaptureButton() }
         }
         root.addView(captureFacade)
         val facadeRow = LinearLayout(this).apply {
@@ -286,7 +338,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(HorizontalScrollView(this).apply { addView(candidatesBox) })
 
         root.addView(TextView(this).apply {
-            text = "Resultado (texto preto e editável):"
+            text = "Resultado (leitura ou situação selecionada):"
             textSize = 14f
             setTextColor(Color.rgb(34, 34, 34))
         })
@@ -317,6 +369,12 @@ class MainActivity : AppCompatActivity() {
         row.addView(Button(this).apply {
             text = "LIMPAR"
             setOnClickListener {
+                noMeterStatus = null
+                if (::recordTypeSpinner.isInitialized) recordTypeSpinner.setSelection(0)
+                group.visibility = View.VISIBLE
+                result.isFocusable = true
+                result.isFocusableInTouchMode = true
+                capture.text = "FOTOGRAFAR E RECONHECER"
                 result.text.clear()
                 candidatesBox.removeAllViews()
                 discardOutputPhoto()
@@ -360,7 +418,8 @@ class MainActivity : AppCompatActivity() {
             val headerVisibility = if (keyboardVisible) View.GONE else View.VISIBLE
             root.getChildAt(0).visibility = headerVisibility
             root.getChildAt(1).visibility = headerVisibility
-            root.getChildAt(2).visibility = headerVisibility
+            root.getChildAt(2).visibility = if (noMeterStatus != null) View.GONE else headerVisibility
+            root.getChildAt(3).visibility = headerVisibility
             if (keyboardVisible && result.hasFocus()) {
                 formScroll.post { scrollResultIntoView() }
             }
@@ -382,6 +441,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (torchBtn.isChecked) setTorch(true)
                 status.text = "Câmera pronta. Toque sobre a plaqueta para focar."
+                if (::captureFacade.isInitialized) {
+                    captureFacade.isEnabled = requestId != null
+                }
             } catch (e: Exception) {
                 status.text = "Erro ao iniciar câmera: ${e.localizedMessage}"
             }
@@ -508,6 +570,76 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    /** Remove apenas os dados da captura do hidrômetro; preserva a foto real da fachada. */
+    private fun clearMeterCapture() {
+        capturedOutputFile?.delete()
+        capturedOutputFile = null
+        capturedPhotoBitmap = null
+        if (::capturedPhotoView.isInitialized) {
+            capturedPhotoView.setImageDrawable(null)
+            capturedPhotoView.visibility = View.GONE
+        }
+        if (::preview.isInitialized) preview.visibility = View.VISIBLE
+        if (::focusMarker.isInitialized) focusMarker.visibility = View.GONE
+        if (::guideBox.isInitialized) {
+            guideBox.visibility = if (mode == METER && noMeterStatus == null) View.VISIBLE else View.GONE
+        }
+        if (::captureFacade.isInitialized) {
+            captureFacade.isEnabled = requestId != null && camera != null && !facadeCaptureInProgress
+        }
+    }
+
+    /** Cria a imagem indicativa exigida pelo formulário quando não há hidrômetro. */
+    private fun createStatusPlaceholder() {
+        val selected = noMeterStatus ?: return
+        capture.isEnabled = false
+        status.text = "Gerando imagem indicativa para $selected..."
+        val raw = File(cacheDir, "qfield_return/status_${requestId}_${System.currentTimeMillis()}.jpg")
+        raw.parentFile?.mkdirs()
+        bg.execute {
+            try {
+                val width = STATUS_CARD_WIDTH
+                val height = STATUS_CARD_HEIGHT
+                val card = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(card)
+                canvas.drawColor(Color.WHITE)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.BLACK
+                    textAlign = Paint.Align.CENTER
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    textSize = 64f
+                }
+                val baseline = height / 2f - (paint.ascent() + paint.descent()) / 2f
+                canvas.drawText(selected, width / 2f, baseline, paint)
+                FileOutputStream(raw).use { stream ->
+                    if (!card.compress(Bitmap.CompressFormat.JPEG, STATUS_CARD_JPEG_QUALITY, stream)) {
+                        throw IllegalStateException("Não foi possível criar a imagem do status.")
+                    }
+                    stream.flush()
+                }
+                val compact = saveCompactPhoto(card, raw)
+                runOnUiThread {
+                    val previous = capturedOutputFile
+                    capturedOutputFile = compact
+                    if (previous != null && previous != compact) previous.delete()
+                    showCapturedPhoto(card)
+                    result.setText(selected)
+                    result.setSelection(result.text.length)
+                    capture.text = "REFAZER FOTO DO STATUS"
+                    capture.isEnabled = true
+                    captureFacade.isEnabled = requestId != null && camera != null && !facadeCaptureInProgress
+                    status.text = "Imagem indicativa criada para $selected. Ela será anexada em FotoHidro; OCR não executado."
+                }
+            } catch (error: Throwable) {
+                raw.delete()
+                runOnUiThread {
+                    capture.isEnabled = true
+                    status.text = "Não foi possível gerar a imagem do status: ${error.localizedMessage}"
+                }
+            }
+        }
+    }
+
     private fun takePhoto() {
         val cameraCapture = imageCapture ?: run {
             status.text = "Câmera ainda não está pronta."
@@ -538,32 +670,59 @@ class MainActivity : AppCompatActivity() {
             })
     }
 
-    /** Captura a fachada separadamente, sem passar a imagem pelo pipeline de OCR. */
-    private fun takeFacadePhoto() {
-        if (requestId == null || capturedOutputFile?.isFile != true) {
-            facadeStatus.text = "Faça primeiro a captura do hidrômetro."
+    /** O primeiro toque abre a prévia para enquadrar; o segundo aciona o obturador. */
+    private fun handleFacadeCaptureButton() {
+        if (!facadeCaptureInProgress) {
+            openFacadeCapturePreview()
+        } else {
+            takeFacadePhoto()
+        }
+    }
+
+    private fun openFacadeCapturePreview() {
+        if (requestId == null) {
+            facadeStatus.text = "Abra esta função pelo formulário do QField para associar a fachada à feição."
             return
         }
-        val cameraCapture = imageCapture ?: run {
+        if (imageCapture == null) {
             facadeStatus.text = "Câmera ainda não está pronta."
             return
         }
 
-        capturedFacadeOutputFile?.delete()
-        capturedFacadeOutputFile = null
-        capturedFacadeBitmap = null
-        facadeThumb.setImageDrawable(null)
-        facadeThumb.visibility = View.GONE
-        capture.isEnabled = false
-        captureFacade.isEnabled = false
         facadeCaptureInProgress = true
-        facadeStatus.text = "Fotografando a fachada..."
+        capture.isEnabled = false
+        captureFacade.text = "CAPTURAR FACHADA"
+        captureFacade.isEnabled = true
+        facadeStatus.text = "Enquadre o imóvel na prévia e toque em CAPTURAR FACHADA."
+        status.text = "Prévia da fachada: ajuste o enquadramento antes de fotografar."
         capturedPhotoView.visibility = View.GONE
         preview.visibility = View.VISIBLE
         focusMarker.visibility = View.GONE
         guideBox.visibility = View.GONE
+    }
 
-        val file = File(cacheDir, "qfield_return/facade_${requestId}.jpg")
+    /** Captura a fachada separadamente, sem passar a imagem pelo pipeline de OCR. */
+    private fun takeFacadePhoto() {
+        if (requestId == null) {
+            facadeCaptureInProgress = false
+            facadeStatus.text = "Abra esta função pelo formulário do QField para associar a fachada à feição."
+            return
+        }
+        val cameraCapture = imageCapture ?: run {
+            facadeStatus.text = "Câmera ainda não está pronta."
+            facadeCaptureInProgress = false
+            captureFacade.text = if (capturedFacadeOutputFile?.isFile == true) "REFAZER FOTO DA FACHADA" else "FOTOGRAFAR FACHADA (OPCIONAL)"
+            captureFacade.isEnabled = requestId != null
+            capture.isEnabled = true
+            return
+        }
+
+        capture.isEnabled = false
+        captureFacade.isEnabled = false
+        captureFacade.text = "SALVANDO FACHADA..."
+        facadeStatus.text = "Capturando e compactando a fachada..."
+
+        val file = File(cacheDir, "qfield_return/facade_${requestId}_${System.currentTimeMillis()}.jpg")
         file.parentFile?.mkdirs()
         file.delete()
         cameraCapture.takePicture(
@@ -577,7 +736,9 @@ class MainActivity : AppCompatActivity() {
                             val review = scaleForReview(full)
                             val compact = saveCompactPhoto(full, file)
                             runOnUiThread {
+                                val previous = capturedFacadeOutputFile
                                 capturedFacadeOutputFile = compact
+                                if (previous != null && previous != compact) previous.delete()
                                 capturedFacadeBitmap = review
                                 facadeThumb.setImageBitmap(review)
                                 facadeThumb.visibility = View.VISIBLE
@@ -586,7 +747,7 @@ class MainActivity : AppCompatActivity() {
                                 restoreMeterPhotoAfterFacade()
                                 facadeCaptureInProgress = false
                                 capture.isEnabled = true
-                                captureFacade.isEnabled = capturedOutputFile?.isFile == true
+                                captureFacade.isEnabled = requestId != null
                             }
                         } catch (error: Throwable) {
                             file.delete()
@@ -595,7 +756,8 @@ class MainActivity : AppCompatActivity() {
                                 restoreMeterPhotoAfterFacade()
                                 facadeCaptureInProgress = false
                                 capture.isEnabled = true
-                                captureFacade.isEnabled = capturedOutputFile?.isFile == true
+                                captureFacade.text = if (capturedFacadeOutputFile?.isFile == true) "REFAZER FOTO DA FACHADA" else "FOTOGRAFAR FACHADA (OPCIONAL)"
+                                captureFacade.isEnabled = requestId != null
                             }
                         }
                     }
@@ -607,7 +769,8 @@ class MainActivity : AppCompatActivity() {
                     restoreMeterPhotoAfterFacade()
                     facadeCaptureInProgress = false
                     capture.isEnabled = true
-                    captureFacade.isEnabled = capturedOutputFile?.isFile == true
+                    captureFacade.text = if (capturedFacadeOutputFile?.isFile == true) "REFAZER FOTO DA FACHADA" else "FOTOGRAFAR FACHADA (OPCIONAL)"
+                    captureFacade.isEnabled = requestId != null
                 }
             }
         )
@@ -964,12 +1127,20 @@ class MainActivity : AppCompatActivity() {
         val text = if (start >= 0 && end >= 0 && start != end)
             result.text.substring(minOf(start, end), maxOf(start, end))
         else result.text.toString()
-        if (text.isBlank()) {
-            Toast.makeText(this, "Não há texto para copiar.", Toast.LENGTH_SHORT).show()
+        if (requestId != null) {
+            if (text.isBlank()) {
+                Toast.makeText(this, "Informe a leitura ou selecione uma situação sem hidrômetro.", Toast.LENGTH_LONG).show()
+                return
+            }
+            if (capturedOutputFile?.isFile != true) {
+                Toast.makeText(this, "Gere a foto do status ou faça a captura do hidrômetro antes de enviar.", Toast.LENGTH_LONG).show()
+                return
+            }
+            returnToQField(text.trim())
             return
         }
-        if (requestId != null) {
-            returnToQField(text.trim())
+        if (text.isBlank()) {
+            Toast.makeText(this, "Não há texto para copiar.", Toast.LENGTH_SHORT).show()
             return
         }
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -987,25 +1158,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun returnToQField(text: String) {
         val currentRequestId = requestId ?: return
-        val imageFile = capturedOutputFile
-        if (imageFile == null || !imageFile.isFile) {
-            Toast.makeText(this, "A foto original não está disponível. Faça uma nova captura.", Toast.LENGTH_LONG).show()
+        val imageFile = capturedOutputFile?.takeIf { it.isFile }
+        val facadeFile = capturedFacadeOutputFile?.takeIf { it.isFile }
+        if (imageFile == null && facadeFile == null) {
+            Toast.makeText(this, "Nenhuma foto válida para associar à feição.", Toast.LENGTH_LONG).show()
             return
         }
         try {
-            val photoUri = FileProvider.getUriForFile(
-                this, "$packageName.ocrfiles", imageFile
-            )
-            val facadeUri = capturedFacadeOutputFile?.takeIf { it.isFile }?.let { file ->
-                runCatching { FileProvider.getUriForFile(this, "$packageName.ocrfiles", file) }.getOrNull()
+            val photoUri = imageFile?.let {
+                FileProvider.getUriForFile(this, "$packageName.ocrfiles", it)
+            }
+            val facadeUri = facadeFile?.let {
+                FileProvider.getUriForFile(this, "$packageName.ocrfiles", it)
             }
             val resultData = Intent().apply {
                 putExtra("request_id", currentRequestId)
                 putExtra("ocr_text", text)
-                putExtra("photo_uri", photoUri.toString())
+                if (photoUri != null) putExtra("photo_uri", photoUri.toString())
                 if (facadeUri != null) putExtra("facade_photo_uri", facadeUri.toString())
-                clipData = ClipData.newUri(contentResolver, "Foto do hidrômetro", photoUri).apply {
-                    if (facadeUri != null) addItem(ClipData.Item(facadeUri))
+                clipData = when {
+                    photoUri != null -> ClipData.newUri(contentResolver, "Foto do hidrômetro", photoUri).apply {
+                        if (facadeUri != null) addItem(ClipData.Item(facadeUri))
+                    }
+                    facadeUri != null -> ClipData.newUri(contentResolver, "Foto da fachada", facadeUri)
+                    else -> null
                 }
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
@@ -1027,12 +1203,13 @@ class MainActivity : AppCompatActivity() {
         capturedFacadeOutputFile?.delete()
         capturedFacadeOutputFile = null
         capturedFacadeBitmap = null
+        facadeCaptureInProgress = false
         if (::facadeThumb.isInitialized) {
             facadeThumb.setImageDrawable(null)
             facadeThumb.visibility = View.GONE
             facadeStatus.text = "Sem foto de fachada. A captura é opcional e não passa por OCR."
             captureFacade.text = "FOTOGRAFAR FACHADA (OPCIONAL)"
-            captureFacade.isEnabled = false
+            captureFacade.isEnabled = requestId != null && camera != null
         }
     }
 
@@ -1089,7 +1266,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showCapturedPhoto(bitmap: Bitmap) {
         capturedPhotoBitmap = bitmap
-        if (::captureFacade.isInitialized) captureFacade.isEnabled = requestId != null && capturedOutputFile?.isFile == true
+        if (::captureFacade.isInitialized) captureFacade.isEnabled = requestId != null && camera != null && !facadeCaptureInProgress
         capturedPhotoView.setImageBitmap(bitmap)
         capturedPhotoView.visibility = View.VISIBLE
         preview.visibility = View.INVISIBLE
@@ -1165,6 +1342,9 @@ class MainActivity : AppCompatActivity() {
         private const val TIGHT_CROP_SCALE = 0.72f
         private const val MAX_REVIEW_SIDE = 2200
         private const val MAX_STORED_PHOTO_SIDE = 1600
+        private const val STATUS_CARD_WIDTH = 800
+        private const val STATUS_CARD_HEIGHT = 450
+        private const val STATUS_CARD_JPEG_QUALITY = 82
         private const val STORED_PHOTO_JPEG_QUALITY = 82
         // Brilho médio (0-255) abaixo do qual a lanterna é sugerida/ligada.
         private const val DARK_LUMA = 45
