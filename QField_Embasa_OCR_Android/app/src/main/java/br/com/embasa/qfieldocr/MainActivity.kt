@@ -48,7 +48,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var result: EditText
     private lateinit var status: TextView
     private lateinit var capture: Button
-    private lateinit var recordTypeSpinner: Spinner
+    private lateinit var recordTypeButtons: LinearLayout
+    private val recordStatusButtons = linkedMapOf<String, Button>()
     private lateinit var focusMarker: View
     private lateinit var guideBox: View
     private lateinit var cameraFrame: FrameLayout
@@ -144,50 +145,74 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(group)
 
-        recordTypeSpinner = Spinner(this).apply {
-            visibility = if (requestId != null) View.VISIBLE else View.GONE
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf("Leitura do hidrômetro (OCR)", "S/Lig", "S/Hidr", "S/Acesso", "Suprimida")
-            )
+        recordTypeButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.VISIBLE
         }
-        root.addView(recordTypeSpinner)
-        recordTypeSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val previousStatus = noMeterStatus
-                if (position == 0) {
-                    if (previousStatus != null) {
-                        noMeterStatus = null
-                        clearMeterCapture()
-                        result.text.clear()
-                        candidatesBox.removeAllViews()
-                        result.isFocusable = true
-                        result.isFocusableInTouchMode = true
-                        capture.text = "FOTOGRAFAR E RECONHECER"
-                        status.text = "Modo Hidrômetro: toque sobre o código para ajustar o foco."
-                    }
-                    group.visibility = View.VISIBLE
-                    return
+        recordTypeButtons.addView(TextView(this).apply {
+            text = "Tipo de registro — toque em uma opção:"
+            textSize = 14f
+            setTextColor(Color.rgb(34, 34, 34))
+            setPadding(0, dp(3), 0, dp(2))
+        })
+        if (requestId == null) {
+            recordTypeButtons.addView(TextView(this).apply {
+                text = "Para gravar o status e o cartão na feição, abra o app pelo formulário do QField."
+                textSize = 12f
+                setTextColor(Color.DKGRAY)
+            })
+        }
+        val ocrButton = Button(this).apply {
+            text = "Leitura do hidrômetro (OCR)"
+            isAllCaps = false
+            setOnClickListener {
+                if (noMeterStatus != null) {
+                    noMeterStatus = null
+                    clearMeterCapture()
+                    result.text.clear()
+                    candidatesBox.removeAllViews()
+                    result.isFocusable = true
+                    result.isFocusableInTouchMode = true
+                    capture.text = "FOTOGRAFAR E RECONHECER"
                 }
-
-                val selected = listOf("S/Lig", "S/Hidr", "S/Acesso", "Suprimida").getOrNull(position - 1) ?: return
-                if (selected == previousStatus) return
-                noMeterStatus = selected
                 meter.isChecked = true
-                group.visibility = View.GONE
-                clearMeterCapture()
-                candidatesBox.removeAllViews()
-                result.setText(selected)
-                result.setSelection(result.text.length)
-                result.isFocusable = false
-                result.isFocusableInTouchMode = false
-                capture.text = "GERAR FOTO DO STATUS"
-                status.text = "Situação $selected selecionada. Toque em GERAR FOTO DO STATUS; não será executado OCR."
+                group.visibility = View.VISIBLE
+                updateRecordStatusButtons(null)
+                status.text = "Modo Hidrômetro: toque sobre o código para ajustar o foco."
             }
         }
+        recordTypeButtons.addView(ocrButton, LinearLayout.LayoutParams(-1, dp(44)))
+        listOf("S/Lig", "S/Hidr", "S/Acesso", "Suprimida").chunked(2).forEach { rowOptions ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            rowOptions.forEach { selected ->
+                val optionButton = Button(this).apply {
+                    text = selected
+                    isAllCaps = false
+                    setOnClickListener {
+                        noMeterStatus = selected
+                        meter.isChecked = true
+                        group.visibility = View.GONE
+                        clearMeterCapture()
+                        candidatesBox.removeAllViews()
+                        result.setText(selected)
+                        result.setSelection(result.text.length)
+                        result.isFocusable = false
+                        result.isFocusableInTouchMode = false
+                        capture.text = "GERAR FOTO DO STATUS"
+                        updateRecordStatusButtons(selected)
+                        status.text = "Situação $selected selecionada. Toque em GERAR FOTO DO STATUS; não será executado OCR."
+                    }
+                }
+                recordStatusButtons[selected] = optionButton
+                row.addView(optionButton, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                    setMargins(dp(2), dp(1), dp(2), dp(1))
+                })
+            }
+            recordTypeButtons.addView(row, LinearLayout.LayoutParams(-1, -2))
+        }
+        root.addView(recordTypeButtons)
 
         // A moldura permite mostrar o marcador no ponto tocado pelo usuário.
         cameraFrame = FrameLayout(this).apply {
@@ -370,7 +395,7 @@ class MainActivity : AppCompatActivity() {
             text = "LIMPAR"
             setOnClickListener {
                 noMeterStatus = null
-                if (::recordTypeSpinner.isInitialized) recordTypeSpinner.setSelection(0)
+                updateRecordStatusButtons(null)
                 group.visibility = View.VISIBLE
                 result.isFocusable = true
                 result.isFocusableInTouchMode = true
@@ -390,7 +415,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(102, 102, 102))
         })
-        // A foto e o seletor ficam fora da área rolável. Só o formulário sobe
+        // A foto e os botões de tipo de registro ficam fora da área rolável. Só o formulário sobe
         // quando o teclado abre, mantendo a imagem visível durante a digitação.
         val formContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         while (root.childCount > 4) {
@@ -413,7 +438,7 @@ class MainActivity : AppCompatActivity() {
                 frameParams.height = desiredFrameHeight
                 cameraFrame.layoutParams = frameParams
             }
-            // Esconde cabeçalho e seletor enquanto se edita para reservar mais
+            // Esconde cabeçalho e botões enquanto se edita para reservar mais
             // altura à foto e ao resultado, sem mover a foto para fora da tela.
             val headerVisibility = if (keyboardVisible) View.GONE else View.VISIBLE
             root.getChildAt(0).visibility = headerVisibility
@@ -426,6 +451,16 @@ class MainActivity : AppCompatActivity() {
             insets
         }
         ViewCompat.requestApplyInsets(root)
+    }
+
+    private fun updateRecordStatusButtons(selected: String?) {
+        recordStatusButtons.forEach { (label, button) ->
+            val isSelected = label == selected
+            button.backgroundTintList = ColorStateList.valueOf(
+                if (isSelected) Color.rgb(0, 107, 145) else Color.rgb(235, 235, 235)
+            )
+            button.setTextColor(if (isSelected) Color.WHITE else Color.BLACK)
+        }
     }
 
     private fun startCamera() {
